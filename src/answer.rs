@@ -204,8 +204,6 @@ fn reason(f: Flow, r: &Row, why: &Why, a: &About) -> Flow {
 }
 
 pub fn answer(rows: &[&Row], a: &About) -> String {
-    let mut rows = rows.to_vec();
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
     let p = a.paint;
     let mut out = String::new();
     if let Some((days, cause)) = a.missed {
@@ -221,14 +219,13 @@ pub fn answer(rows: &[&Row], a: &About) -> String {
         return out + &nothing_there(a);
     }
     let of = |want: fn(&State) -> bool| rows.iter().copied().filter(|r| want(&r.state)).collect::<Vec<&Row>>();
-    let (mut failed, updated, skipped, same, left) = (
+    let (failed, updated, skipped, same, left) = (
         of(|s| matches!(s, State::Failed(_))),
         of(|s| matches!(s, State::Updated { .. })),
         of(|s| matches!(s, State::Skipped(_))),
         of(|s| *s == State::Unchanged),
         of(|s| *s == State::NotTried),
     );
-    failed.sort_by_key(|r| !r.needs_you());
     let offline = |r: &&Row| matches!(&r.state, State::Failed(why) if why.offline);
     if !failed.is_empty() && updated.is_empty() && same.is_empty() && left.is_empty() && failed.iter().all(offline) {
         out += &(p.plate("No internet, so nothing was updated") + "\n");
@@ -374,18 +371,13 @@ pub fn all(rows: &[Row], a: &About) -> String {
     let most = rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0);
     let wide = if p.width.is_some() { most.min(40) } else { most };
     let version = rows.iter().map(|r| r.version.chars().count()).max().unwrap_or(0).min(14);
-    let mut agents: Vec<&str> = Vec::new();
-    for r in rows {
-        if !agents.contains(&r.agent.as_str()) {
-            agents.push(&r.agent);
-        }
-    }
+    let mut agents: Vec<&str> = rows.iter().map(|r| r.agent.as_str()).collect();
+    agents.sort_unstable();
+    agents.dedup();
     let mut out = String::new();
     for agent in agents {
         let _ = writeln!(out, "{}", p.plate(if agent.is_empty() { "Unknown" } else { agent }));
-        let mut mine: Vec<&Row> = rows.iter().filter(|r| r.agent == agent).collect();
-        mine.sort_by(|a, b| a.name.cmp(&b.name));
-        for r in mine {
+        for r in rows.iter().filter(|r| r.agent == agent) {
             let start = format!("  {:<wide$}  {:<version$}  ", cut(&r.name, wide), cut(&r.version, 14));
             let room = p.width.map_or(usize::MAX, |w| w.saturating_sub(wide + version + 6));
             let state = match &r.state {
@@ -402,6 +394,11 @@ pub fn all(rows: &[Row], a: &About) -> String {
     }
     out.truncate(out.trim_end().len());
     out + "\n"
+}
+
+/// Something that went wrong. Lines that are set in are commands, and stay whole so they can be copied.
+pub fn trouble(p: Paint, text: &str) -> String {
+    text.lines().map(|l| if l.is_empty() || l.starts_with(' ') { format!("{l}\n") } else { line(p).plain(l).end() }).collect()
 }
 
 pub fn cut_off(p: Paint) -> String {
@@ -421,9 +418,8 @@ pub fn daily(past: &Past, a: &About, at: (u32, u32), tell_how: bool) -> String {
     } else {
         out += &line(p).plain("If something needs you, your next terminal says so in one line. Otherwise it stays quiet.").end();
     }
-    let _ = writeln!(out, "\n{}   {}", p.command("skills-update daily 08:30"), p.dim("another time"));
-    let _ = writeln!(out, "{}     {}", p.command("skills-update daily off"), p.dim("only when you ask"));
-    out
+    out.push('\n');
+    out + &pair(p, "skills-update daily 08:30", "another time", 28) + &pair(p, "skills-update daily off", "only when you ask", 28)
 }
 
 /// The one line a new terminal shows, and only when something needs the person.
@@ -449,7 +445,8 @@ pub fn history(past: &Past, a: &About) -> String {
     let sum = |f: fn(&crate::state::Day) -> u64| usize::try_from(past.days.iter().map(f).sum::<u64>()).unwrap_or(0);
     let bad = past.days.iter().filter(|d| d.failed > 0).count();
     let failed = if bad == 0 { "nothing failed".to_string() } else { format!("something failed on {}", many(bad, "day", "days")) };
-    format!("{}  {}\n", a.paint.violet(&blocks), a.paint.dim(&format!("14 days: {} updated, {failed}", sum(|d| d.updated))))
+    let text = format!("14 days: {} updated, {failed}", sum(|d| d.updated));
+    Flow::new(&(a.paint.violet(&blocks) + " "), 15, 0, a.paint).say(&text, |w| a.paint.dim(w)).end()
 }
 
 const HELP: [(&str, &str); 9] = [
@@ -465,10 +462,13 @@ const HELP: [(&str, &str); 9] = [
 ];
 
 pub fn help(p: Paint) -> String {
-    HELP.iter().fold(String::new(), |out, (command, what)| {
-        let gap = " ".repeat(27 - command.len());
-        out + &p.command(command) + &gap + &p.dim(what) + "\n"
-    })
+    HELP.iter().map(|(command, what)| pair(p, command, what, 27)).collect()
+}
+
+/// A command and what it does, side by side, or below each other in a narrow window.
+fn pair(p: Paint, command: &str, what: &str, column: usize) -> String {
+    let (between, at) = if p.width.is_some_and(|w| w < column + 20) { ("\n    ".to_string(), 4) } else { (" ".repeat(column - command.len()), column) };
+    Flow::new(&(p.command(command) + &between), at, at, p).say(what, |w| p.dim(w)).end()
 }
 
 pub fn help_json() -> Value {
@@ -513,7 +513,7 @@ pub fn answer_json(rows: &[&Row], at: i64, a: &About) -> Value {
 pub fn row_json(r: &Row, whole: bool) -> Value {
     let mut out = json!({"name": r.name, "agent": r.agent, "version": r.version, "state": word(&r.state), "when": stamp(r.at)});
     match &r.state {
-        State::Updated { from, .. } => out["from"] = json!(from),
+        State::Updated { from, to } => (out["from"], out["to"]) = (json!(from), json!(to)),
         State::Failed(why) => (out["why"], out["fix"], out["needsYou"], out["days"]) = (json!(why.text), json!(why.fix), json!(r.needs_you()), json!(r.days)),
         State::Skipped(why) => out["why"] = json!(why),
         _ => {}

@@ -110,12 +110,14 @@ impl App {
         if self.json {
             say(&pretty(&json!({"error": text})));
         }
-        eprintln!("{text}");
+        eprint!("{}", answer::trouble(self.paint, text));
         WRONG
     }
 
-    /// Prints the answer in the form that was asked for, and says whether anything failed.
+    /// Prints the answer in the form that was asked for, what needs the person first, and says whether anything failed.
     fn answer(&self, past: &Past, rows: &[&Row], about: &About) -> u8 {
+        let (needy, others): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|r| r.needs_you());
+        let rows = &[needy, others].concat()[..];
         say(&if self.json { pretty(&answer::answer_json(rows, past.when, about)) } else { answer::answer(rows, about) });
         if rows.iter().any(|r| matches!(r.state, board::State::Failed(_))) { FAILED } else { FINE }
     }
@@ -169,7 +171,7 @@ impl App {
 
     fn unknown(&self, name: &str) -> u8 {
         let known = self.past.rows.iter().map(|r| r.name.as_str()).chain(VERBS);
-        let near = known.map(|k| (steps_between(name, k), k)).min().filter(|(far, _)| *far <= 2);
+        let near = known.map(|k| (steps_between(name, k), k)).min().filter(|(far, _)| *far <= 2 && far * 2 <= name.chars().count());
         self.wrong(&near.map_or_else(|| format!("No skill is called {name}. skills-update all lists them."), |(_, k)| format!("No skill is called {name}. Did you mean skills-update {k}?")))
     }
 
@@ -244,7 +246,7 @@ impl App {
         if self.json {
             say(&pretty(&json!({"error": text})));
         }
-        eprintln!("{text}");
+        eprint!("{}", answer::trouble(self.paint, text));
         FAILED
     }
 

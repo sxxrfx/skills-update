@@ -144,6 +144,7 @@ impl Past {
                 (self.full, self.count) = (run.now, self.count + 1);
             }
         }
+        self.rows.sort_by(|a, b| (&a.name, &a.agent).cmp(&(&b.name, &b.agent)));
         self.when = run.now;
     }
 

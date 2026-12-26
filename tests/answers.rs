@@ -13,14 +13,12 @@ fn a_usual_day() {
     let w = World::new("usual");
     let said = w.run(&["--json"]);
     assert_eq!(said.code, Some(1));
-    let mut updated = said.names("updated");
-    updated.sort();
-    assert_eq!(updated, ["release-notes", "sql-coach", "tidy-tests"]);
+    assert_eq!(said.names("updated"), ["release-notes", "sql-coach", "tidy-tests"]);
     let answer = said.json();
     assert_eq!((answer["unchanged"].clone(), said.names("skipped")), (json!(14), vec!["my-notes".to_string()]));
-    let mut failed = said.names("failed");
-    failed.sort();
-    assert_eq!(failed, ["map-maker", "team-handbook"]);
+    assert_eq!(said.names("failed"), ["team-handbook", "map-maker"], "what needs the person comes first");
+    let all: Vec<String> = w.run(&["all", "--json"]).json().as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+    assert!(all.len() == 20 && all.is_sorted(), "{all:?}");
     let disk = w.disk();
     assert_eq!((disk["sql-coach"].as_str(), disk["tidy-tests"].as_str(), disk["team-handbook"].as_str()), ("1.5.0", "two", "3.2.0"));
     assert!(fs::read_to_string(w.home(".claude/skills/my-notes/guide/a.md")).unwrap().contains("my own words"));
@@ -485,6 +483,8 @@ fn a_pipe_gets_plain_text() {
     assert!(w.run(&["help"]).out.contains("skills-update daily off"));
     assert!(w.run(&["help", "--json"]).json().as_array().unwrap().len() > 5);
     assert_eq!(w.run(&["--nonsense"]).code, Some(2));
+    assert!(w.run(&["lst"]).err.contains("Did you mean skills-update last?"));
+    assert!(w.run(&["rel"]).err.contains("skills-update all lists them."), "too far from anything");
 }
 
 /// Notes that cannot be read are as good as none. Nothing is lost with them.
