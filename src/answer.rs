@@ -204,6 +204,8 @@ fn reason(f: Flow, r: &Row, why: &Why, a: &About) -> Flow {
 }
 
 pub fn answer(rows: &[&Row], a: &About) -> String {
+    let mut rows = rows.to_vec();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
     let p = a.paint;
     let mut out = String::new();
     if let Some((days, cause)) = a.missed {

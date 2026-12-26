@@ -262,6 +262,10 @@ fn codex(world: &Path, home: &Path, args: &[&str]) -> i32 {
     names.sort();
     match args {
         ["plugin", "marketplace", "list", "--json"] => {
+            if let Some(text) = has("fail") {
+                eprintln!("Error: {text}");
+                return 1;
+            }
             let row = |n: &String| json!({"name": n, "root": markets.join(n), "marketplaceSource": {"sourceType": "git", "source": "https://example.test/x.git"}});
             println!("{}", json!({"marketplaces": names.iter().map(row).collect::<Vec<_>>()}));
             0
