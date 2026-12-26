@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Times the old and the new program in turn, in throwaway homes with stand-ins for every tool. About a minute.
 
-    tools/measure.py            waits until the computer is at least half idle, then measures and prints JSON
-    tools/measure.py --now      does not wait
+    tools/measure.py            measures while the computer is at least half idle, and prints JSON
+    tools/measure.py --now      does not wait for that
+
+A scene that ended on a busy computer is measured again. After five minutes without calm it gives up, with code 75.
 
 The old one is the script at the tag pre-v2-2026-12-25, and needs Node. Every number is a median with its range. Before
 each run the home is put back to the same start, and after it the disk is checked, so a run that did nothing cannot count.
@@ -26,6 +28,15 @@ def idle():
     """How much of the processor is free, in percent, over one second."""
     out = subprocess.run(["top", "-l", "2", "-s", "1", "-n", "0"], capture_output=True, text=True).stdout
     return float(re.findall(r"([\d.]+)% idle", out)[-1])
+
+
+def calm(until):
+    while (free := idle()) < 50 and "--now" not in sys.argv:
+        if time.time() > until:
+            print(f"The computer is only {free:.0f}% idle, so nothing was measured.", file=sys.stderr)
+            sys.exit(75)
+        time.sleep(3)
+    return free
 
 
 def home(base, scene, slow, fresh):
@@ -75,37 +86,43 @@ def summary(values):
     return {"median": round(statistics.median(values), 1), "range": [round(min(values), 1), round(max(values), 1)], "runs": len(values)}
 
 
+def one(base, programs, scene, slow, times, args, fresh, name):
+    """One scene, old and new in turn."""
+    d, took, memory = home(base, scene, slow, fresh), {k: [] for k in programs}, {k: [] for k in programs}
+    before = disk(d) if fresh is not None else {}
+    for _ in range(times):
+        for k, command in programs.items():
+            again(d)
+            ms, mb, said = run(command + args, d)
+            if fresh is not None:
+                after, calls = disk(d), sum(1 for _ in open(f"{d}/world/calls"))
+                changed = [s for s in after if after[s] != before[s]]
+                assert calls > 5 and len(changed) == fresh and not any("BROKEN" in v for v in after.values()), f"{k}, {name}: {calls} calls, {changed}\n{said}"
+            took[k].append(ms)
+            memory[k].append(mb)
+    return took, memory
+
+
 def main():
-    calm, base, result = [idle()], tempfile.mkdtemp(prefix="measure-", dir=os.environ.get("TMPDIR")), {}
-    while "--now" not in sys.argv and calm[-1] < 50:
-        time.sleep(5)
-        calm = [idle()]
+    until, base, result, free = time.time() + 300, tempfile.mkdtemp(prefix="measure-", dir=os.environ.get("TMPDIR")), {}, {}
     try:
         old, node = f"{base}/old-skills-update", shutil.which("node")
         with open(old, "wb") as f:
             f.write(subprocess.run(["git", "-C", ROOT, "show", "pre-v2-2026-12-25:bin/skills-update"], check=True, capture_output=True).stdout)
         programs = {"old": [node, old], "new": [NEW]}
-        memory = {k: [] for k in programs}
         for name, (scene, slow, times, args, fresh) in SCENES.items():
-            d, took = home(base, scene, slow, fresh), {k: [] for k in programs}
-            for _ in range(times):
-                for k, command in programs.items():
-                    again(d)
-                    before = disk(d) if fresh is not None else {}
-                    ms, mb, said = run(command + args, d)
-                    if fresh is not None:
-                        after, calls = disk(d), sum(1 for _ in open(f"{d}/world/calls"))
-                        changed = [s for s in after if after[s] != before[s]]
-                        assert calls > 5 and len(changed) == fresh and not any("BROKEN" in v for v in after.values()), f"{k}, {name}: {calls} calls, {changed}\n{said}"
-                    took[k].append(ms)
-                    if slow:
-                        memory[k].append(mb)
+            while True:
+                before = calm(until)
+                took, memory = one(base, programs, scene, slow, times, args, fresh, name)
+                after = idle()
+                if after >= 50 or "--now" in sys.argv:
+                    break
+            free[name] = [before, after]
             result[f"{name}, ms"] = {k: summary(v) for k, v in took.items()}
-            calm.append(idle())
         result["memory, MB"] = {k: summary(v) for k, v in memory.items()}
         real = os.path.realpath(node)
         result["size, KB"] = {"old script": round(os.path.getsize(old) / 1000, 1), "the Node folder it needs": round(int(subprocess.run(["du", "-sk", os.path.dirname(os.path.dirname(real))], capture_output=True, text=True).stdout.split()[0]) * 1.024), "new": round(os.path.getsize(NEW) / 1000, 1)}
-        result["processor idle between scenes, %"] = calm
+        result["processor idle before and after, %"] = free
         print(json.dumps(result, indent=2))
     finally:
         shutil.rmtree(base, ignore_errors=True)

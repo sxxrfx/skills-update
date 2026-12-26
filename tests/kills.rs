@@ -41,6 +41,7 @@ fn at_every_step(which: usize, how: &str, env: &[(&str, &str)]) {
     let line = format!("{tool} {}{words}", if tool == "pnpm" { "dlx " } else { "" });
     let steps = steps_of(&line);
     assert!(steps >= 3, "{line} takes only {steps} steps, so this proves nothing");
+    println!("{steps} moments: {line}, {how}");
     for n in 1..=steps {
         let note = format!("{line}: {how} {n}");
         let w = World::one_of_each();
@@ -104,6 +105,7 @@ fn own_steps(w: &World, env: &[(&str, &str)]) -> usize {
 fn program_dies(quarter: usize) {
     let steps = own_steps(&World::one_of_each(), &[]);
     assert!(steps > 60, "only {steps} steps");
+    println!("{} moments: the program, killed", (1..=steps).filter(|n| n % 4 == quarter).count());
     for n in (1..=steps).filter(|n| n % 4 == quarter) {
         let w = World::one_of_each();
         let said = w.run_with(&["--json"], &[("STEP_KILL", &n.to_string())]);
