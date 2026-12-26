@@ -3,6 +3,8 @@
 mod world;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::thread::sleep;
+use std::time::Duration;
 use world::World;
 
 const TOOLS: [(&str, &str); 6] = [
@@ -45,10 +47,17 @@ fn at_every_step(which: usize, how: &str, env: &[(&str, &str)]) {
     for n in 1..=steps {
         let note = format!("{line}: {how} {n}");
         let w = World::one_of_each();
-        w.rule(&format!("{line} => {how} {n}"));
+        // A tool that goes on alone takes its time, or it would have ended before anyone looks.
+        w.rule(&format!("{line} => {how} {n}{}", if how == "parent-at" { "; each 15" } else { "" }));
         let said = w.run_with(&["--json"], env);
         if how == "parent-at" || how == "both-at" {
             assert_eq!(said.code, None, "{note}: the program should have been killed");
+            if how == "parent-at" {
+                w.run(&["last"]);
+                w.all_whole(&format!("{note}, at the first look"));
+                sleep(Duration::from_millis(15 * (steps - n) as u64 + 50));
+                w.all_whole(&format!("{note}, when the tool would have ended"));
+            }
         } else {
             assert_eq!(said.code, Some(1), "{note}: {}", said.out);
             let answer = said.json();
@@ -215,7 +224,7 @@ fn killed_right_after_a_start() {
         assert_eq!(w.run_with(&["--json"], &[("STEP_KILL", "writing")]).code, None, "{tool}");
         w.run(&["last"]);
         w.all_whole(tool);
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        sleep(Duration::from_millis(600));
         w.all_whole(&format!("{tool}, half a second later"));
         w.nothing_left(tool);
     }
@@ -232,9 +241,10 @@ fn a_tool_that_goes_on_with_several_skills_is_ended_first() {
         }
         w.rule(&format!("pnpm => each 15; stubborn; parent-at {n}"));
         assert_eq!(w.run(&["--json"]).code, None, "{n}");
-        w.run(&["last"]);
+        // The look takes its time after each skill, so a tool that still lives gets to one that was put back already.
+        w.run_with(&["last"], &[("STEP_WAIT", "closed"), ("STEP_WAIT_MS", "60")]);
         w.all_whole(&format!("{n}, at the first look"));
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        sleep(Duration::from_millis(500));
         w.all_whole(&format!("{n}, half a second later"));
         w.nothing_left(&format!("{n}"));
     }

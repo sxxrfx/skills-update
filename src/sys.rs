@@ -45,7 +45,8 @@ pub fn step(name: &str) {
     }
     assert!(!here("STEP_PANIC"), "a test asked for a fault at {name}");
     if here("STEP_WAIT") {
-        std::thread::sleep(Duration::from_millis(1500));
+        let long = std::env::var("STEP_WAIT_MS").map_or(1500, |ms| ms.parse().expect("a number of milliseconds"));
+        std::thread::sleep(Duration::from_millis(long));
     }
 }
 
