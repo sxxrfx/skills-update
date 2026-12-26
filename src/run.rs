@@ -1,0 +1,102 @@
+//! One run: every tool in a lane of its own, so that none can stop another.
+use crate::answer::Paint;
+use crate::ask::Asker;
+use crate::board::{Board, Item, State};
+use crate::keep::recover;
+use crate::state::{Past, Store};
+use crate::sys;
+use crate::tools::{Ctx, claude, clones, codex, gemini, packed};
+use crate::why::Why;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+const TOOLS: [&str; 7] = ["claude", "codex", "gemini", "gh", "pnpm", "npx", "git"];
+
+pub fn asker(store: &Store, home: &Path, past: &Past) -> Asker {
+    let limit = std::env::var("SKILLS_UPDATE_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+    Asker { home: home.to_path_buf(), path: path(home, past), state: store.dir.clone(), limit: Duration::from_secs(limit) }
+}
+
+/// Where the tools are. The daily job starts with almost no folders to look in, so the ones of the last run in a
+/// terminal are added, and the usual ones after that.
+fn path(home: &Path, past: &Past) -> String {
+    if let Ok(only) = std::env::var("SKILLS_UPDATE_PATH") {
+        return only;
+    }
+    let own = std::env::var("PATH").unwrap_or_default();
+    let usual = [".local/bin", ".bun/bin", ".local/share/mise/shims", ".volta/bin", "Library/pnpm"].map(|d| home.join(d));
+    let system = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from);
+    let mut all: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(&own).chain(std::env::split_paths(&past.path)).chain(usual).chain(system) {
+        if dir.is_absolute() && !all.contains(&dir) {
+            all.push(dir);
+        }
+    }
+    std::env::join_paths(all).map(|p| p.to_string_lossy().into_owned()).unwrap_or(own)
+}
+
+pub fn tools_here(asker: &Asker) -> Vec<String> {
+    TOOLS.iter().filter(|t| asker.find(t).is_some()).map(ToString::to_string).collect()
+}
+
+/// Updates everything, or only the named skills. The caller holds the lock.
+pub fn update(asker: Asker, past: &Past, names: &[String], live: Option<Paint>) -> Vec<Item> {
+    static FAULT: Mutex<String> = Mutex::new(String::new());
+    std::panic::set_hook(Box::new(|fault| {
+        *FAULT.lock().unwrap_or_else(PoisonError::into_inner) = fault.to_string();
+    }));
+    let state = asker.state.clone();
+    let c = Ctx { asker, board: Board::new(live), wanted: names.to_vec(), past: past.raw_rows(), had: past.tools.clone() };
+    let put_back = || {
+        for stuck in recover(&state) {
+            let id = c.board.add(Item::new("stuck", "", stuck.name, ""));
+            c.fail(id, Why::yours(format!("An earlier run was cut off, and it could not be put back: {}. Its copy is in {}.", stuck.why.trim_end_matches('.'), stuck.dir.display()), None));
+        }
+    };
+    put_back();
+    let whole = lanes(&c);
+    if !whole {
+        put_back();
+    }
+    let mut items = c.board.finish(sys::stopping());
+    let fault = FAULT.lock().unwrap_or_else(PoisonError::into_inner);
+    for i in items.iter_mut().filter(|i| i.log.is_empty() && matches!(&i.state, State::Failed(why) if why.text == crate::board::NOT_REACHED)) {
+        i.log.clone_from(&fault);
+    }
+    items
+}
+
+/// Runs the lanes side by side. False when one of them ended in a fault of this program.
+fn lanes(c: &Ctx) -> bool {
+    fn lane(work: impl FnOnce()) -> bool {
+        catch_unwind(AssertUnwindSafe(work)).is_ok()
+    }
+    let (mut own, mut folders) = (Vec::new(), Vec::new());
+    let found = lane(|| own = clones::find(c)) & lane(|| folders = packed::find(c));
+    let (own, folders) = (&own, &folders);
+    let (done, clones_done) = channel::<()>();
+    let ended: Vec<bool> = std::thread::scope(|s| {
+        let all = [
+            s.spawn(move || lane(|| claude::update(c))),
+            s.spawn(move || lane(|| codex::update(c))),
+            s.spawn(move || lane(|| gemini::update(c))),
+            s.spawn(move || {
+                let _done = done;
+                lane(|| clones::update(c, own))
+            }),
+            s.spawn(move || {
+                // A clone can be a folder with other skills in it. Those wait until it has been moved into place.
+                let inside: Vec<PathBuf> = folders.iter().map(|p| p.dir.clone()).chain([c.home().join(".agents/skills")]).collect();
+                if clones::holds(own, &inside) {
+                    let _ = clones_done.recv();
+                }
+                lane(|| packed::update(c, folders))
+            }),
+        ];
+        all.into_iter().map(|t| t.join().unwrap_or(false)).collect()
+    });
+    found && ended.into_iter().all(|whole| whole)
+}
