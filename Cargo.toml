@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.98"
 description = "Updates the skills and plugins of every coding agent, and says in one screen what changed and what failed."
 license = "MIT"
-repository = "https://github.com/sxxrfx/skills-update"
 
 [dependencies]
 libc = "0.2"
@@ -19,5 +18,4 @@ steps = []
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true
