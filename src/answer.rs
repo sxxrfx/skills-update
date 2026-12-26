@@ -192,7 +192,7 @@ fn again(a: &About) -> Option<String> {
 /// A failure's reason and the next step.
 fn reason(f: Flow, r: &Row, why: &Why, a: &About) -> Flow {
     let p = a.paint;
-    let own = format!("skills-update {}", r.name);
+    let own = if r.agent.is_empty() { "skills-update".into() } else { format!("skills-update {}", r.name) };
     let f = f.plain(&why.text);
     let f = if r.days >= 3 { f.plain(&format!("It has failed {} days in a row.", r.days)) } else { f };
     match (&why.fix, again(a)) {

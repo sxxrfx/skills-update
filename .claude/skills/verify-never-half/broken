@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Takes each guard out of a copy of the real program and runs the tests that should notice. Every copy has to fail.
+
+  broken            all of them, after the whole program has passed the same tests
+  broken GUARD...   only these
+
+The names are the ones in NeverHalf.tla."""
+import concurrent.futures, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+# GUARD: (file, what is there, what is there without it, the tests that have to fail)
+GUARDS = {
+    "CopyFirst": ("src/keep.rs", "sys::copy(&k.part.place, &to)?;\n                if Some(sys::mark(&to)?) != k.mark {", "if false {", "gemini_dies"),
+    "NoteAfterCopies": ("src/keep.rs", 'let new = dir.with_extension("new");', "let new = dir.clone();", "the_program_dies"),
+    "Lock": ("src/sys.rs", "Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),", "Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Some(f)),", "eight_runs two_runs"),
+    "RecoverFirst": ("src/keep.rs", "pub fn recover(state: &Path) -> Vec<Stuck> {", "pub fn recover(state: &Path) -> Vec<Stuck> {\n    if state.exists() {\n        let _ = sys::remove(&state.join(\"open\"));\n        let _ = fs::create_dir_all(state.join(\"open\"));\n        return Vec::new();\n    }", "skills_and_the_program_die"),
+    "EndLeftover": ("src/keep.rs", "end_leftover(&dir).and_then(|()| read_note(&dir))", "read_note(&dir).inspect(|_| drop(end_leftover))", "a_run_that_is_killed gemini_goes_on"),
+    "NumberBeforeStart": ("src/ask.rs", "if let Some(note) = &note {", "if let Some(note) = note.as_ref().filter(|_| false) {", "killed_right_after_a_start"),
+    "EndHelpers": ("src/ask.rs", "if sys::group_lives(group) && !sys::end_group(group) {", "if false {", "a_helper_that_outlives"),
+    "TimeLimit": ("src/ask.rs", "began.elapsed() > self.limit", "began.elapsed() > self.limit * 1000", "a_tool_that_does_not_want"),
+    "JudgeByDisk": ("src/tools/claude.rs", '!changed && said["updateOutcome"] == "updated"', "false", "only_says_so"),
+    "FillHoles": ("src/tools/claude.rs", "let gaps = damaged(&row, changed);", "let gaps: Vec<PathBuf> = vec![];", "half_a_plugin"),
+    "AskSourceFirst": ("src/tools/claude.rs", "if good {", "if good || true {", "not_fine_when_its_marketplace"),
+    "UntriedIsFailed": ("src/board.rs", "i.state = State::Failed(Why::later(NOT_REACHED))", "i.state = State::Unchanged", "a_fault_of_its_own"),
+    "EditsSeenInCopy": ("src/tools/packed.rs", "!= Some(&words_of(copy).unwrap_or_default())", "!= Some(&words_of(copy).unwrap_or_default()) && false", "an_edit_at_any"),
+    "KeepEdits": ("src/keep.rs", "if sys::mark(&k.copy).ok() == k.mark {", "if true {", "an_edit_at_any"),
+    "LookBeforePutBack": ("src/keep.rs", "_ if self.in_place() => Ok(()),", "_ if false => Ok(()),", "gemini_and_the_program_die the_repair"),
+    "PutListBack": ("src/keep.rs", "(Kind::Entry, _) => self.put_entry_back(),", "(Kind::Entry, _) => Ok(drop(Kept::put_entry_back)),", "gh_dies"),
+    "RenameBeforeDelete": ("src/keep.rs", 'fs::rename(dir, &old)?;\n    sys::step("closed");\n    clear(&old)', 'clear_slowly(dir)', "the_program_dies"),
+}
+# More to change in the same file, or to add at its end.
+ALSO = {"NumberBeforeStart": ('sys::step(if job.is_some() { "writing" } else { "started" });', '''sys::step(if job.is_some() { "writing" } else { "started" });
+        if let Some(j) = job {
+            fs::write(j.tool_note(), format!("{} {}", child.id(), sys::began(child.id().cast_signed()).unwrap_or(0)))?;
+        }''')}
+EXTRA = {"RenameBeforeDelete": '''
+fn clear_slowly(dir: &Path) -> io::Result<()> {
+    for e in fs::read_dir(dir)?.flatten().filter(|e| e.file_name() != NOTE) {
+        sys::remove(&e.path())?;
+        sys::step("closed");
+    }
+    clear(dir)
+}
+'''}
+children = set()
+
+def run(args, cwd, env, limit):
+    p = subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    children.add(p)
+    try:
+        out, _ = p.communicate(timeout=limit)
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        return -9, p.communicate()[0] + "\nIT DID NOT END"
+    finally:
+        children.discard(p)
+
+def try_one(guard, base):
+    began, d = time.time(), base / (guard or "whole")
+    d.mkdir()
+    for f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "src", "tests", "examples", "target/debug"):
+        (d / f).parent.mkdir(parents=True, exist_ok=True)
+        # A copy that shares its blocks with the original, so the build only has to do the program again.
+        subprocess.run(["cp", "-Rcp", ROOT / f, d / f], check=True)
+    names = " ".join(sorted({n for g in GUARDS.values() for n in g[3].split()})) if not guard else GUARDS[guard][3]
+    if guard:
+        file, old, new, _ = GUARDS[guard]
+        text = (d / file).read_text()
+        for old, new in [(old, new)] + ([ALSO[guard]] if guard in ALSO else []):
+            if text.count(old) != 1:
+                return guard, False, f"its line is no longer in {file}; correct it in this script", 0
+            text = text.replace(old, new)
+        (d / file).write_text(text + EXTRA.get(guard, ""))
+    tmp = d / "tmp"; tmp.mkdir()
+    env = {**os.environ, "TMPDIR": str(tmp), "TEST_LIMIT": "15" if guard else "60", "CARGO_TARGET_DIR": str(d / "target")}
+    # Cargo would keep the tests it has, and those start the program of the original folder.
+    for f in (d / "tests").rglob("*.rs"):
+        f.touch()
+    code, out = run(["nice", "-n", "10", "cargo", "test", "-q", "-j3", "--features", "steps", "--no-fail-fast", "--no-run"], d, env, 200)
+    if code:
+        return guard, False, "it does not build:\n" + out[-1500:], 0
+    tests = max((d / "target/debug/deps").glob("kills-*[0-9a-f]"), key=lambda f: f.stat().st_mtime)
+    if str(d / "target/debug/skills-update").encode() not in tests.read_bytes():
+        return guard, False, "the tests would start another program", 0
+    code, out = run(["nice", "-n", "10", "cargo", "test", "-q", "--features", "steps", "--no-fail-fast", "--test", "kills", "--test", "answers", "--", "--test-threads", "4", *names.split()], d, env, 200)
+    subprocess.run(["pkill", "-9", "-f", str(d)])
+    failed = sorted(set(re.findall(r"^    ([a-z_0-9]+)$", out, re.M)))
+    ran = sum(int(n) for n in re.findall(r"(\d+) passed", out)) + len(failed)
+    shutil.rmtree(d, ignore_errors=True)
+    if not ran:
+        return guard, False, "no test ran:\n" + out[-800:], 0
+    return guard, bool(failed) or "IT DID NOT END" in out, ", ".join(failed) or f"{ran} tests pass", time.time() - began
+
+def main():
+    wanted = sys.argv[1:]
+    unknown = [g for g in wanted if g not in GUARDS]
+    if unknown:
+        sys.exit(f"no guard called {unknown[0]}; there are {', '.join(GUARDS)}")
+    subprocess.run(["nice", "-n", "10", "cargo", "test", "-q", "-j4", "--features", "steps", "--no-run"], cwd=ROOT, check=True)
+    base, bad = pathlib.Path(tempfile.mkdtemp(prefix="skills-update-broken-")).resolve(), 0
+    try:
+        with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("AT_ONCE", "3"))) as pool:
+            for guard, noticed, what, took in pool.map(lambda g: try_one(g, base), ([] if wanted else [None]) + (wanted or list(GUARDS))):
+                if guard is None:
+                    print(f"{'the whole program':20} {'FAILS ' + what if noticed else 'passes: ' + what}  ({took:.0f} s)", flush=True); bad |= noticed
+                else:
+                    print(f"{guard:20} {'taken out fails ' + what if noticed else 'TAKEN OUT IS NOT NOTICED: ' + what}  ({took:.0f} s)", flush=True); bad |= not noticed
+    finally:
+        for p in list(children):
+            os.killpg(p.pid, signal.SIGKILL)
+        shutil.rmtree(base, ignore_errors=True)
+    sys.exit(int(bad))
+
+main()

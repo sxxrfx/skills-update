@@ -104,7 +104,7 @@ impl Asker {
             })
         };
         let mut child = command.spawn()?;
-        sys::step("started");
+        sys::step(if job.is_some() { "writing" } else { "started" });
         let group = child.id().cast_signed();
         let (tell, told) = channel();
         let waiting = std::thread::spawn(move || tell.send(child.wait()));

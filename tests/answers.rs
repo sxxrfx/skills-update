@@ -168,7 +168,7 @@ fn your_own_edits_stay() {
 fn a_tool_that_does_not_want_to_stop_is_stopped() {
     let w = World::one_of_each();
     w.rule("gemini => stubborn; hang-at 3; child");
-    let said = w.run_with(&["--json"], &[("SKILLS_UPDATE_LIMIT", "1")]);
+    let said = w.run_with(&["--json"], &[("SKILLS_UPDATE_LIMIT", "3")]);
     assert_eq!((said.names("failed"), said.names("updated").len()), (vec!["map-maker".to_string()], 5));
     assert!(said.out.contains("did not answer in time"));
     w.all_whole("a stubborn tool");
@@ -474,10 +474,16 @@ fn broken_notes_do_not_stop_a_run() {
 /// When a tool's list has a shape nobody has seen, that is a failure and not an empty list.
 #[test]
 fn a_list_that_cannot_be_read_is_a_failure() {
-    for (tool, name) in [("claude plugin list", "claude-plugins"), ("codex plugin marketplace list", "codex-plugins")] {
+    for (tool, name) in [("claude plugin list", "Claude Code plugins"), ("codex plugin marketplace list", "Codex plugins")] {
         let w = World::one_of_each();
         w.rule(&format!("{tool} => fail not now"));
         let said = w.run(&["--json"]);
         assert_eq!((said.names("failed"), said.names("updated").len()), (vec![name.to_string()], 5), "{}", said.out);
+        w.calm();
+        w.run(&["--json"]);
+        w.rule(&format!("{tool} => fail not now"));
+        let skill = if tool.starts_with("claude") { "sql-coach" } else { "shell-safety" };
+        assert_eq!(w.run(&[skill, "--json"]).names("failed"), [skill]);
+        assert_eq!(w.run(&["map-maker", "--json"]).code, Some(0));
     }
 }

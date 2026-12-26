@@ -23,11 +23,7 @@ pub fn update(c: &Ctx) {
     }
     let list = c.asker.ask("codex", &["plugin", "marketplace", "list", "--json"], c.home(), None);
     let Some(Value::Array(all)) = json_in(&list.out).map(|v| v["marketplaces"].clone()) else {
-        if let Some(i) = (!crate::sys::stopping()).then(|| c.add(Item::new(KIND, AGENT, "codex-plugins", ""))).flatten() {
-            c.log(i, &list);
-            c.fail(i, why(&list, None));
-        }
-        return;
+        return c.no_list(KIND, AGENT, "Codex plugins", &list);
     };
     let mut found = Vec::new();
     for m in all.iter().filter(|m| m["marketplaceSource"]["sourceType"] == "git") {
@@ -56,9 +52,9 @@ fn one(c: &Ctx, id: usize, name: &str, root: &Path) {
     // Codex says "upgraded" also when it fetched the same thing again, so only the disk tells what is new.
     let chosen = json_in(&answer.out).is_some_and(|v| v["selectedMarketplaces"].as_array().is_some_and(|a| a.iter().any(|m| m == name)));
     if answer.end != End::Exit(0) || !chosen {
-        c.undo(id, &job, &[0], why(&answer, None));
+        c.undo(id, &job, &[0], State::Failed(why(&answer, None)));
     } else if after.is_empty() {
-        c.undo(id, &job, &[0], Why::later("Only half of the new version arrived, so the old one stays."));
+        c.undo(id, &job, &[0], State::Failed(Why::later("Only half of the new version arrived, so the old one stays.")));
     } else if after == before {
         c.board.set(id, State::Unchanged);
     } else {

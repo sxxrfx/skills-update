@@ -10,7 +10,7 @@ use crate::why::Why;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const TOOLS: [&str; 7] = ["claude", "codex", "gemini", "gh", "pnpm", "npx", "git"];
@@ -71,21 +71,27 @@ pub fn update(asker: Asker, past: &Past, names: &[String], live: Option<Paint>) 
 
 /// Runs the lanes side by side. False when one of them ended in a fault of this program.
 fn lanes(c: &Ctx) -> bool {
-    fn lane(work: impl FnOnce()) -> bool {
-        catch_unwind(AssertUnwindSafe(work)).is_ok()
-    }
-    let (mut own, mut folders) = (Vec::new(), Vec::new());
-    let found = lane(|| own = clones::find(c)) & lane(|| folders = packed::find(c));
-    let (own, folders) = (&own, &folders);
+    // A lane that breaks may have skills nobody has put on the board yet, so the lane itself goes on it.
+    let lane = |name: &'static str, work: &dyn Fn()| {
+        let whole = catch_unwind(AssertUnwindSafe(work)).is_ok();
+        if !whole {
+            c.board.add(Item::new("fault", "", name, ""));
+        }
+        whole
+    };
+    let (own, folders) = (OnceLock::new(), OnceLock::new());
+    let mut whole = lane("skills in git", &|| drop(own.set(clones::find(c))));
+    whole &= lane("skills from gh", &|| drop(folders.set(packed::find(c))));
+    let (own, folders) = (own.get().map_or(&[][..], Vec::as_slice), folders.get().map_or(&[][..], Vec::as_slice));
     let (done, clones_done) = channel::<()>();
-    let ended: Vec<bool> = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let all = [
-            s.spawn(move || lane(|| claude::update(c))),
-            s.spawn(move || lane(|| codex::update(c))),
-            s.spawn(move || lane(|| gemini::update(c))),
+            s.spawn(move || lane("Claude Code plugins", &|| claude::update(c))),
+            s.spawn(move || lane("Codex plugins", &|| codex::update(c))),
+            s.spawn(move || lane("Gemini CLI extensions", &|| gemini::update(c))),
             s.spawn(move || {
                 let _done = done;
-                lane(|| clones::update(c, own))
+                lane("skills in git", &|| clones::update(c, own))
             }),
             s.spawn(move || {
                 // A clone can be a folder with other skills in it. Those wait until it has been moved into place.
@@ -93,10 +99,9 @@ fn lanes(c: &Ctx) -> bool {
                 if clones::holds(own, &inside) {
                     let _ = clones_done.recv();
                 }
-                lane(|| packed::update(c, folders))
+                lane("skills from gh", &|| packed::with_gh(c, folders)) & lane("skills from npx skills", &|| packed::with_skills(c, folders))
             }),
         ];
-        all.into_iter().map(|t| t.join().unwrap_or(false)).collect()
-    });
-    found && ended.into_iter().all(|whole| whole)
+        all.into_iter().fold(whole, |so_far, t| t.join().unwrap_or(false) & so_far)
+    })
 }

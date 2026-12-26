@@ -44,13 +44,13 @@ fn one(c: &Ctx, id: usize, name: &str, dir: &Path, signed: &Path) {
     let all = answer.all();
     let says = |words: &str| all.contains(words);
     let bad = all.lines().find(|l| { let l = l.to_lowercase(); ["fail", "error", "not found", "no git remotes", "unable to", "could not", "cannot"].iter().any(|w| l.contains(w)) });
+    let undo = |then: State| c.undo(id, &job, &[0, 1], then);
     if answer.good() && says("missing install metadata") {
-        c.undo(id, &job, &[0, 1], Why::later(""));
-        c.board.set(id, State::Skipped("It has no source to update from.".into()));
+        undo(State::Skipped("It has no source to update from.".into()));
     } else if !answer.good() {
-        c.undo(id, &job, &[0, 1], why(&answer, None));
+        undo(State::Failed(why(&answer, None)));
     } else if let Some(line) = bad {
-        c.undo(id, &job, &[0, 1], explain(line));
+        undo(State::Failed(explain(line)));
     } else if says("successfully updated") && !version(dir).is_empty() && !job.untouched(0) {
         let text = diff(job.copy(0), dir);
         c.board.change(id, |i| i.diff = text);
@@ -58,7 +58,7 @@ fn one(c: &Ctx, id: usize, name: &str, dir: &Path, signed: &Path) {
     } else if says("already up to date") && job.untouched(0) {
         c.board.set(id, State::Unchanged);
     } else {
-        c.undo(id, &job, &[0, 1], Why::later("Gemini CLI did not say what became of it, so the old version stays."));
+        undo(State::Failed(Why::later("Gemini CLI did not say what became of it, so the old version stays.")));
     }
     c.close(job, &[id]);
 }

@@ -44,11 +44,7 @@ pub fn update(c: &Ctx) {
     }
     let list = c.asker.ask("claude", &["plugin", "list", "--json"], c.home(), None);
     let Some(Value::Array(all)) = json_in(&list.out) else {
-        if let Some(i) = (!crate::sys::stopping()).then(|| c.add(Item::new(KIND, AGENT, "claude-plugins", ""))).flatten() {
-            c.log(i, &list);
-            c.fail(i, why(&list, None));
-        }
-        return;
+        return c.no_list(KIND, AGENT, "Claude Code plugins", &list);
     };
     let mut by_market: BTreeMap<String, Vec<Plugin>> = BTreeMap::new();
     for p in &all {
@@ -145,15 +141,15 @@ fn one(c: &Ctx, places: &Places, market: &str, p: &Plugin) {
     // calls it up to date for ever, so what is missing is filled in here, from the same commit.
     let gaps = damaged(&row, changed);
     let filled = source.as_ref().is_none_or(|s| gaps.iter().all(|f| fill(&s.join(f), &place.join(f)).is_ok()));
+    let undo = |then: State| c.undo(id, &job, &[0, 1], then);
     if said["shownCommand"].is_string() && said["outcome"] != "ok" {
-        c.undo(id, &job, &[0, 1], Why::later(""));
-        c.board.set(id, State::Skipped("Its update runs a command of its own. Look at it first with claude plugin update.".into()));
+        undo(State::Skipped("Its update runs a command of its own. Look at it first with claude plugin update.".into()));
     } else if said["outcome"] != "ok" || !matches!(answer.end, End::Exit(_)) {
-        c.undo(id, &job, &[0, 1], why(&answer, said["message"].as_str()));
+        undo(State::Failed(why(&answer, said["message"].as_str())));
     } else if !filled || !place.is_dir() {
-        c.undo(id, &job, &[0, 1], Why::yours("Part of it is missing on this computer. Install it again.", None));
+        undo(State::Failed(Why::yours("Part of it is missing on this computer. Install it again.", None)));
     } else if !changed && said["updateOutcome"] == "updated" {
-        c.undo(id, &job, &[0, 1], Why::later("Claude Code said it was updated, but nothing changed on the disk."));
+        undo(State::Failed(Why::later("Claude Code said it was updated, but nothing changed on the disk.")));
     } else {
         let old = job.copy(0).join(p.folder.file_name().unwrap_or_default());
         c.board.change(id, |i| {

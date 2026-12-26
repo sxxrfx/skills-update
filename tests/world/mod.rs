@@ -9,7 +9,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-const LONGEST: Duration = Duration::from_secs(60);
+/// How long one command may take.
+fn longest() -> Duration {
+    Duration::from_secs(std::env::var("TEST_LIMIT").map_or(60, |s| s.parse().unwrap()))
+}
 
 pub struct World {
     pub dir: PathBuf,
@@ -48,7 +51,7 @@ fn finish(mut command: Command) -> Said {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if began.elapsed() > LONGEST {
+        if began.elapsed() > longest() {
             child.kill().unwrap();
             panic!("{command:?} did not end");
         }

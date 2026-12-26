@@ -57,7 +57,7 @@ macro_rules! every_step {
     ($($name:ident: $which:expr, $how:expr;)*) => {$(
         #[test]
         fn $name() {
-            at_every_step($which, $how, &[("SKILLS_UPDATE_LIMIT", "1")]);
+            at_every_step($which, $how, if $how == "hang-at" { &[("SKILLS_UPDATE_LIMIT", "2")] } else { &[] });
         }
     )*};
 }
@@ -136,5 +136,69 @@ fn the_repair_dies_as_well() {
             }
             comes_right(&w, &format!("{tool}: the repair at step {n}"));
         }
+    }
+}
+
+/// Saves an edit while the program stands still at one step, and wants it back afterwards.
+#[test]
+fn an_edit_at_any_moment_stays() {
+    for (kind, name, step) in [
+        ("gh", ".claude/skills/colour-check", "note"),
+        ("gh", ".claude/skills/colour-check", "opened"),
+        ("gh", ".claude/skills/colour-check", "swap"),
+        ("clone", ".codex/skills/tidy-tests", "note"),
+        ("clone", ".codex/skills/tidy-tests", "opened"),
+        ("clone", ".codex/skills/tidy-tests", "swap"),
+        ("skills", "type-hints", "note"),
+    ] {
+        let w = World::new("empty");
+        w.add(kind, name, "1.0.0", "2.0.0");
+        let log = w.dir.join("steps");
+        let file = if kind == "skills" { w.home(".agents/skills/type-hints") } else { w.home(name) }.join("guide/a.md");
+        let said = std::thread::scope(|s| {
+            let run = s.spawn(|| w.run_with(&["--json"], &[("STEP_LOG", log.to_str().unwrap()), ("STEP_WAIT", step)]));
+            while !fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.ends_with(&format!(" {step}"))) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            fs::write(&file, "my own words\nVersion 1.0.0\n").unwrap();
+            run.join().unwrap()
+        });
+        assert!(fs::read_to_string(&file).unwrap().contains("my own words"), "{name} at {step}: the edit is lost. {}", said.out);
+        assert!(!said.json()["skipped"].as_array().unwrap().is_empty() || !said.json()["failed"].as_array().unwrap().is_empty(), "{name} at {step}: {}", said.out);
+        w.all_whole(&format!("{name} edited at {step}"));
+        w.nothing_left(name);
+    }
+}
+
+/// A fault in the program itself ends one lane. The others go on, and what was not reached is not called fine.
+#[test]
+fn a_fault_of_its_own_is_a_failure() {
+    let steps = own_steps(&World::one_of_each(), &[]);
+    for n in (1..=steps).step_by(3) {
+        let w = World::one_of_each();
+        let said = w.run_with(&["--json"], &[("STEP_PANIC", &n.to_string())]);
+        let answer = said.json();
+        let (failed, updated) = (said.names("failed"), said.names("updated"));
+        assert!(answer["unchanged"] == 0 && !failed.is_empty() && updated.len() >= 4, "a fault at step {n}: {answer}");
+        let lane = failed.iter().any(|f| f.contains(' '));
+        assert!(lane && failed.iter().filter(|f| !f.contains(' ')).count() + updated.len() >= 5, "a fault at step {n}: {answer}");
+        w.all_whole(&format!("a fault at step {n}"));
+        comes_right(&w, &format!("a fault at step {n}"));
+    }
+}
+
+/// Killed at the very moment a tool that writes starts. Only the tool itself can have written down who it is by then.
+#[test]
+fn killed_right_after_a_start() {
+    for (kind, name, tool) in [("gemini", "map-maker", "gemini"), ("skills", "type-hints", "pnpm"), ("codex", "shell-safety", "codex plugin marketplace upgrade")] {
+        let w = World::new("empty");
+        w.add(kind, name, "1.0.0", "2.0.0");
+        w.rule(&format!("{tool} => slow 300; hang-at 3"));
+        assert_eq!(w.run_with(&["--json"], &[("STEP_KILL", "writing")]).code, None, "{tool}");
+        w.run(&["last"]);
+        w.all_whole(tool);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        w.all_whole(&format!("{tool}, half a second later"));
+        w.nothing_left(tool);
     }
 }

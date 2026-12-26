@@ -3,7 +3,7 @@
 use crate::ask::{Answer, Asker};
 use crate::board::{Board, Item, State};
 use crate::keep::Job;
-use crate::why::Why;
+use crate::why::{Why, why};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -84,6 +84,20 @@ impl Ctx {
         });
     }
 
+    /// For a tool that could not say what it has. Skills that were asked for by name are known from the last run.
+    pub fn no_list(&self, kind: &'static str, agent: &str, name: &str, answer: &Answer) {
+        let failed = |item: Item| {
+            let id = self.board.add(item);
+            self.log(id, answer);
+            self.fail(id, why(answer, None));
+        };
+        if self.wanted.is_empty() {
+            return failed(Item::new("list", "", name, ""));
+        }
+        let known = self.past.iter().filter(|r| r["kind"] == kind).filter_map(|r| r["name"].as_str());
+        known.filter(|n| self.wants(n)).for_each(|n| failed(Item::new(kind, agent, n, "")));
+    }
+
     /// The state of skills whose tool is not there. Once it was, that needs the person; later it is only mentioned.
     pub fn without(&self, tool: &str) -> State {
         if self.had.iter().any(|t| t == tool) {
@@ -93,10 +107,10 @@ impl Ctx {
         }
     }
 
-    /// Undoes what a failed tool did, and says why it failed. If undoing fails, that is the bigger news.
-    pub fn undo(&self, id: usize, job: &Job, parts: &[usize], why: Why) {
+    /// Undoes what a tool did, and then says what became of the skill. If undoing fails, that is the bigger news.
+    pub fn undo(&self, id: usize, job: &Job, parts: &[usize], then: State) {
         match parts.iter().try_for_each(|p| job.put_back(*p)) {
-            Ok(()) => self.fail(id, why),
+            Ok(()) => self.board.set(id, then),
             Err(e) => self.fail(id, Why::yours(format!("The version before it could not be put back: {e}."), None)),
         }
     }

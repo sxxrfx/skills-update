@@ -43,6 +43,7 @@ pub fn step(name: &str) {
         // SAFETY: ends this process.
         unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
     }
+    assert!(!here("STEP_PANIC"), "a test asked for a fault at {name}");
     if here("STEP_WAIT") {
         std::thread::sleep(Duration::from_millis(1500));
     }

@@ -66,7 +66,12 @@ fn edited(c: &Ctx, id: usize, version: &str, dir: &Path) -> bool {
     edited
 }
 
-pub fn update(c: &Ctx, all: &[Packed]) {
+/// The same, seen in the copy: an edit made after the first look and before the copy was made.
+fn edited_since(c: &Ctx, id: usize, copy: &Path) -> bool {
+    c.board.get(id).memo.split(' ').nth(1) != Some(&words_of(copy).unwrap_or_default())
+}
+
+pub fn with_gh(c: &Ctx, all: &[Packed]) {
     let list = c.home().join(".agents/.skill-lock.json");
     let mine: Vec<&Packed> = all.iter().filter(|p| {
         let keep = edited(c, p.on_board, about(&p.dir).get("github-tree-sha").map_or("", String::as_str), &p.dir);
@@ -78,7 +83,7 @@ pub fn update(c: &Ctx, all: &[Packed]) {
     let (together, alone): (Vec<&Packed>, Vec<&Packed>) = mine.into_iter().partition(|p| !p.path.is_empty());
     if !together.is_empty() {
         match open(c, "gh", &list, &together) {
-            Ok(job) => with_gh(c, job, &together, true),
+            Ok(job) => ask_gh(c, job, &together, true),
             // One folder that cannot be copied must not keep the others from their update.
             Err(_) => together.iter().for_each(|p| by_itself(c, &list, p)),
         }
@@ -86,7 +91,6 @@ pub fn update(c: &Ctx, all: &[Packed]) {
     for p in alone {
         by_itself(c, &list, p);
     }
-    with_skills(c, all);
 }
 
 /// The first half of the parts are the skills, the second half their entries in the list.
@@ -97,14 +101,15 @@ fn open(c: &Ctx, name: &str, list: &Path, all: &[&Packed]) -> std::io::Result<Jo
 
 fn by_itself(c: &Ctx, list: &Path, p: &Packed) {
     match open(c, &format!("gh-{}-{}", p.name, p.on_board), list, &[p]) {
-        Ok(job) => with_gh(c, job, &[p], false),
+        Ok(job) => ask_gh(c, job, &[p], false),
         Err(e) => c.no_copy(p.on_board, &e),
     }
 }
 
 /// `gh` sees only the copies. It names a skill after its folder, with the number of the copy before it when it was
 /// given the folder above.
-fn with_gh(c: &Ctx, job: Job, all: &[&Packed], numbered: bool) {
+fn ask_gh(c: &Ctx, job: Job, all: &[&Packed], numbered: bool) {
+    let late: Vec<bool> = all.iter().enumerate().map(|(i, p)| edited_since(c, p.on_board, job.copy(i))).collect();
     let above = job.copy(0).parent().unwrap_or(job.copy(0));
     let dir = if numbered { above.parent().unwrap_or(above) } else { above };
     let answer = c.asker.ask("gh", &["skill", "update", "--all", "--dir", &dir.to_string_lossy()], c.home(), Some(&job));
@@ -120,20 +125,22 @@ fn with_gh(c: &Ctx, job: Job, all: &[&Packed], numbered: bool) {
     for (i, p) in all.iter().enumerate() {
         let id = p.on_board;
         c.log(id, &answer);
-        let undo = |why: Why| c.undo(id, &job, &[all.len() + i], why);
+        let undo = |then: State| c.undo(id, &job, &[all.len() + i], then);
         let updated = answer.out.lines().any(|l| l.trim_end().ends_with(&format!("Updated {}", named(i))));
-        if old {
-            undo(Why::yours("gh is too old to update skills.", Some("brew upgrade gh")));
+        if late[i] {
+            undo(State::Skipped(EDITED.into()));
+        } else if old {
+            undo(State::Failed(Why::yours("gh is too old to update skills.", Some("brew upgrade gh"))));
         } else if !matches!(answer.end, End::Exit(_)) {
-            undo(why(&answer, None));
+            undo(State::Failed(why(&answer, None)));
         } else if let Some(why) = said("Failed to update", i).or_else(|| said("Not updating", i)).or_else(|| lost.get(p.repo.as_str()).cloned()) {
-            undo(explain(&why));
+            undo(State::Failed(explain(&why)));
         } else if updated {
             taken(c, &job, i, p, all.len() + i);
         } else if spoke && !answer.all().contains(&format!("{} has no GitHub metadata", named(i))) {
             c.board.set(id, State::Unchanged);
         } else {
-            undo(why(&answer, None));
+            undo(State::Failed(why(&answer, None)));
         }
     }
     c.close(job, &all.iter().map(|p| p.on_board).collect::<Vec<_>>());
@@ -145,7 +152,7 @@ fn taken(c: &Ctx, job: &Job, i: usize, p: &Packed, listed: usize) {
     let sha = |dir: &Path| about(dir).get("github-tree-sha").cloned().unwrap_or_default();
     let (from, to) = (sha(&p.dir), sha(job.copy(i)));
     if to.is_empty() || from == to {
-        return c.undo(id, job, &[listed], Why::later("gh said it was updated, but nothing changed on the disk."));
+        return c.undo(id, job, &[listed], State::Failed(Why::later("gh said it was updated, but nothing changed on the disk.")));
     }
     match job.take(i) {
         Ok(true) => {
@@ -157,15 +164,14 @@ fn taken(c: &Ctx, job: &Job, i: usize, p: &Packed, listed: usize) {
             c.board.set(id, State::Updated { from: short(&from), to: short(&to) });
         }
         Ok(false) => {
-            c.undo(id, job, &[listed], Why::later(""));
-            c.board.set(id, State::Skipped(EDITED.into()));
+            c.undo(id, job, &[listed], State::Skipped(EDITED.into()));
         }
-        Err(e) => c.undo(id, job, &[listed], Why::later(format!("The new version could not be put in its place: {e}."))),
+        Err(e) => c.undo(id, job, &[listed], State::Failed(Why::later(format!("The new version could not be put in its place: {e}.")))),
     }
 }
 
 /// The rest of the shared list belongs to the `skills` program. It clears a folder before it fills it again.
-fn with_skills(c: &Ctx, by_gh: &[Packed]) {
+pub fn with_skills(c: &Ctx, by_gh: &[Packed]) {
     let list = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()).map_or_else(|| c.home().join(".agents"), |d| PathBuf::from(d).join("skills")).join(".skill-lock.json");
     let known = read_json(&list);
     let mut mine = Vec::new();
@@ -199,6 +205,10 @@ fn with_skills(c: &Ctx, by_gh: &[Packed]) {
     for (id, name, version, places) in mine {
         let parts = places.iter().map(folder).chain([entry(&list, &["skills", &name])]).collect();
         match Job::open(&c.asker.state, &format!("skills-{name}"), parts) {
+            Ok(job) if edited_since(c, id, job.copy(0)) => {
+                c.close(job, &[id]);
+                c.board.set(id, State::Skipped(EDITED.into()));
+            }
             Ok(job) => open.push((id, name, version, places, job)),
             Err(e) => c.no_copy(id, &e),
         }
@@ -218,22 +228,21 @@ fn with_skills(c: &Ctx, by_gh: &[Packed]) {
 #[expect(clippy::too_many_arguments, reason = "all of it is needed to judge one skill, and nothing else needs it")]
 fn judge(c: &Ctx, id: usize, answer: &Answer, row: Option<&Value>, listed: &Value, before: &str, places: &[PathBuf], job: &Job) {
     let every: Vec<usize> = (0..=places.len()).collect();
-    let undo = |why: Why| c.undo(id, job, &every, why);
+    let undo = |then: State| c.undo(id, job, &every, then);
     let now = listed["skillFolderHash"].as_str().unwrap_or_default();
     let whole = places.iter().all(|d| d.join("SKILL.md").metadata().is_ok_and(|m| m.len() > 0));
     let same = (0..places.len()).all(|i| job.untouched(i));
     let main = &places[0];
-    let (true, Some(row)) = (matches!(answer.end, End::Exit(_)), row) else { return undo(why(answer, None)) };
+    let (true, Some(row)) = (matches!(answer.end, End::Exit(_)), row) else { return undo(State::Failed(why(answer, None))) };
     match row["status"].as_str().unwrap_or_default() {
-        "failed" => undo(why(answer, row["error"].as_str())),
+        "failed" => undo(State::Failed(why(answer, row["error"].as_str()))),
         "skipped" => {
-            undo(Why::later(""));
             let why = row["reason"].as_str().unwrap_or("it did not say why").trim_end_matches('.');
-            c.board.set(id, State::Skipped(if why == "Deleted upstream" { "Its source no longer has it.".into() } else { format!("The skills program skipped it: {why}.") }));
+            undo(State::Skipped(if why == "Deleted upstream" { "Its source no longer has it.".into() } else { format!("The skills program skipped it: {why}.") }));
         }
         "up_to_date" if same => c.board.set(id, State::Unchanged),
-        "updated" | "up_to_date" if !whole => undo(Why::later("Only half of the new version arrived, so the old one stays.")),
-        "updated" if same => undo(Why::later("The skills program said it was updated, but nothing changed on the disk.")),
+        "updated" | "up_to_date" if !whole => undo(State::Failed(Why::later("Only half of the new version arrived, so the old one stays."))),
+        "updated" if same => undo(State::Failed(Why::later("The skills program said it was updated, but nothing changed on the disk."))),
         "updated" => {
             let text = diff(job.copy(0), main);
             c.board.change(id, |i| {
@@ -242,6 +251,6 @@ fn judge(c: &Ctx, id: usize, answer: &Answer, row: Option<&Value>, listed: &Valu
             });
             c.board.set(id, State::Updated { from: short(before), to: short(now) });
         }
-        _ => undo(Why::later("The skills program did not say what became of it, so the old version stays.")),
+        _ => undo(State::Failed(Why::later("The skills program did not say what became of it, so the old version stays."))),
     }
 }

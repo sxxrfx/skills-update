@@ -102,6 +102,11 @@ fn pull(c: &Ctx, clone: &Clone, before: &str) {
         c.fail(id, Why::yours("Its files are kept outside its folder, which this program does not update.", None));
         return c.close(job, &[id]);
     }
+    // An edit made since the first look is in the copy, where it can be seen for certain.
+    if edits(&git(&["status", "--porcelain"]).out) {
+        c.board.set(id, State::Skipped(EDITED.into()));
+        return c.close(job, &[id]);
+    }
     let pulled = git(&["pull", "--ff-only", "--quiet"]);
     c.log(id, &pulled);
     let (after, status) = (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"]));
