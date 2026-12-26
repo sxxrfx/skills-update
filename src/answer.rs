@@ -294,7 +294,11 @@ pub fn answer(rows: &[&Row], a: &About) -> String {
         };
         out += &(p.plate(&head) + "\n");
     }
-    out + &rest(&same, &skipped, &left, a)
+    out += &rest(&same, &skipped, &left, a);
+    if out.ends_with("\n\n") {
+        out.pop();
+    }
+    out
 }
 
 fn news(updated: &[&Row], a: &About, room: usize, name: &dyn Fn(&Row) -> String) -> String {

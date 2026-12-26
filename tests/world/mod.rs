@@ -63,7 +63,9 @@ fn finish(mut command: Command) -> Said {
         fs::remove_file(f).unwrap();
         text
     };
-    Said { code: status.code(), out: read(&out), err: read(&err) }
+    let said = Said { code: status.code(), out: read(&out), err: read(&err) };
+    assert!(!said.out.ends_with("\n\n"), "{command:?} ends with an empty line:\n{}", said.out);
+    said
 }
 
 impl World {

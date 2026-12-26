@@ -298,7 +298,7 @@ impl App {
                 Ok(Some(lock)) => break lock,
                 Ok(None) if !waited => {
                     waited = true;
-                    eprintln!("Another update is running, so this one waits.");
+                    eprintln!("Another update is running, so this one waits.\n");
                 }
                 Ok(None) if sys::stopping() => return STOPPED,
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
