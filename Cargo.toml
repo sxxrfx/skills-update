@@ -1,0 +1,23 @@
+[package]
+name = "skills-update"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Updates the skills and plugins of every coding agent, and says in one screen what changed and what failed."
+license = "MIT"
+repository = "https://github.com/sxxrfx/skills-update"
+
+[dependencies]
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[features]
+# Lets a test stop the program at a chosen step. Never on in a build someone uses.
+steps = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
