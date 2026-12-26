@@ -112,7 +112,7 @@ fn words(list: &[&str]) -> String {
     match list {
         [] => String::new(),
         [one] => (*one).to_string(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [most @ .., last] => format!("{} and {last}", most.join(", ")),
     }
 }
 
@@ -262,7 +262,10 @@ fn news(updated: &[&Row], a: &About, room: usize, name: &dyn Fn(&Row) -> String)
     let at = updated[0].at;
     let once = updated.iter().all(|r| r.at / 60 == at / 60) && !(a.fresh && at == a.now);
     let mut out = p.plate(&format!("{} updated", updated.len()));
-    out += &if once { format!(" {}\n", p.dim(&when(at, a.now))) } else { "\n".into() };
+    if once {
+        out += &(" ".to_string() + &p.dim(&when(at, a.now)));
+    }
+    out.push('\n');
     let shown = if updated.len() > room + 1 && p.width.is_some() { room } else { updated.len() };
     let versions = |r: &Row| if let State::Updated { from, to } = &r.state { (from.clone(), to.clone()) } else { Default::default() };
     let wide = updated[..shown].iter().map(|r| versions(r).0.chars().count()).max().unwrap_or(0).min(14);
@@ -370,7 +373,11 @@ pub fn all(rows: &[Row], a: &About) -> String {
     let wide = if p.width.is_some() { most.min(40) } else { most };
     let version = rows.iter().map(|r| r.version.chars().count()).max().unwrap_or(0).min(14);
     let mut agents: Vec<&str> = Vec::new();
-    rows.iter().for_each(|r| if !agents.contains(&r.agent.as_str()) { agents.push(&r.agent) });
+    for r in rows {
+        if !agents.contains(&r.agent.as_str()) {
+            agents.push(&r.agent);
+        }
+    }
     let mut out = String::new();
     for agent in agents {
         let _ = writeln!(out, "{}", p.plate(if agent.is_empty() { "Unknown" } else { agent }));
@@ -396,7 +403,7 @@ pub fn all(rows: &[Row], a: &About) -> String {
 }
 
 pub fn cut_off(p: Paint) -> String {
-    p.plate("The last run was cut off") + "\n" + &Flow::new("  ", 2, 2, p).plain("The next run puts right what it left behind.").word("skills-update", &p.command("skills-update")).end()
+    p.plate("The last run was cut off") + "\n" + &Flow::new("  ", 2, 2, p).plain("What it left half done has been put back.").word("skills-update", &p.command("skills-update")).end()
 }
 
 /// What `daily` says once it is on.

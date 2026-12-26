@@ -14,6 +14,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Lets a test stop the program at a chosen step. Never on in a build someone uses.
 steps = []
 
+[[test]]
+name = "kills"
+required-features = ["steps"]
+
 [profile.release]
 opt-level = "s"
 lto = true

@@ -3,7 +3,7 @@ use super::{Ctx, diff, json_in, read_json, short};
 use crate::ask::End;
 use crate::board::{Item, State};
 use crate::keep::{Job, folder};
-use crate::why::Why;
+use crate::why::{Why, why};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,7 @@ pub fn update(c: &Ctx) {
     let Some(Value::Array(all)) = json_in(&list.out).map(|v| v["marketplaces"].clone()) else {
         if let Some(i) = (!crate::sys::stopping()).then(|| c.add(Item::new(KIND, AGENT, "codex-plugins", ""))).flatten() {
             c.log(i, &list);
-            c.fail(i, c.why(&list, None));
+            c.fail(i, why(&list, None));
         }
         return;
     };
@@ -56,7 +56,7 @@ fn one(c: &Ctx, id: usize, name: &str, root: &Path) {
     // Codex says "upgraded" also when it fetched the same thing again, so only the disk tells what is new.
     let chosen = json_in(&answer.out).is_some_and(|v| v["selectedMarketplaces"].as_array().is_some_and(|a| a.iter().any(|m| m == name)));
     if answer.end != End::Exit(0) || !chosen {
-        c.undo(id, &job, &[0], c.why(&answer, None));
+        c.undo(id, &job, &[0], why(&answer, None));
     } else if after.is_empty() {
         c.undo(id, &job, &[0], Why::later("Only half of the new version arrived, so the old one stays."));
     } else if after == before {

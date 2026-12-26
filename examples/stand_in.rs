@@ -5,7 +5,8 @@
 //! `calls` (what was asked). A line `NAME TEXT` in `unreachable` makes one source fail. Nothing here uses the network.
 //!
 //! A rule is `WORDS => ACTION; ACTION`, where WORDS is part of the command line. The actions are `slow MS`, `hang`,
-//! `hang-at N`, `die-at N`, `parent-at N`, `both-at N`, `fail TEXT`, `exit N`, `lie`, `stubborn` and `child`.
+//! `hang-at N`, `die-at N`, `parent-at N`, `both-at N`, `fail TEXT`, `exit N`, `lie`, `stubborn`, `child` and
+//! `count`, which notes every step in the file `steps`.
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -74,6 +75,9 @@ fn step() {
     let n = STEP.get() + 1;
     STEP.set(n);
     let at = |action: &str| has(action).is_some_and(|v| v.parse() == Ok(n));
+    if has("count").is_some() {
+        append(&PathBuf::from(std::env::var_os("STAND_IN").unwrap()).join("steps"), "step");
+    }
     unsafe {
         if at("parent-at") || at("both-at") {
             libc::kill(libc::getppid(), libc::SIGKILL);

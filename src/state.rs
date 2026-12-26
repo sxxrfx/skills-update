@@ -1,11 +1,13 @@
 //! What the program remembers between runs, in one file that is always replaced as a whole.
 use crate::board::{Item, State};
+use crate::keep::recover;
 use crate::sys;
 use crate::why::Why;
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// One skill as the last run left it.
 #[derive(Clone, Debug)]
@@ -229,15 +231,28 @@ impl Store {
     }
 
     pub fn begin(&self) -> io::Result<()> {
-        fs::write(self.running(), "")
+        let me = std::process::id().cast_signed();
+        fs::write(self.running(), format!("{me} {}", sys::began(me).unwrap_or(0)))
     }
 
     pub fn end(&self) {
         let _ = fs::remove_file(self.running());
     }
 
-    /// Whether the last run ended without finishing, and none is busy now.
+    /// Whether the last run ended without finishing, and none is busy now. What it left half done is put back at once,
+    /// so a new terminal is enough and nobody has to wait for the next run.
     pub fn cut_off(&self) -> bool {
-        self.running().exists() && matches!(self.lock(), Ok(Some(_)))
+        let Ok(note) = fs::read_to_string(self.running()) else { return false };
+        let lives = note.split_once(' ').is_some_and(|(pid, then)| pid.parse().ok().and_then(sys::began).is_some_and(|began| began.to_string() == then));
+        // A tool that was just being started when its run was killed holds the lock until it has noted its number.
+        let tries = if lives { 1 } else { 400 };
+        for _ in 0..tries {
+            if let Ok(Some(_lock)) = self.lock() {
+                recover(&self.dir);
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
     }
 }

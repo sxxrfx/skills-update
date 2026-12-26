@@ -3,7 +3,7 @@
 use crate::ask::{Answer, Asker};
 use crate::board::{Board, Item, State};
 use crate::keep::Job;
-use crate::why::{Why, why};
+use crate::why::Why;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -104,17 +104,15 @@ impl Ctx {
     /// Forgets the copies. A copy that cannot be deleted does not matter, but a job that stays open does.
     pub fn close(&self, job: Job, ids: &[usize]) {
         if !job.close() {
-            ids.iter().for_each(|id| self.fail(*id, Why::later("Its copies could not be put away, so the next run puts the old version back.")));
+            for id in ids {
+                self.fail(*id, Why::later("Its copies could not be put away, so the next run puts the old version back."));
+            }
         }
     }
 
     /// For a copy that could not be made. Nothing was started, so nothing changed.
     pub fn no_copy(&self, id: usize, e: &std::io::Error) {
         self.fail(id, Why::later(format!("No safe copy could be made, so it was left alone: {e}.")));
-    }
-
-    pub fn why(&self, answer: &Answer, words: Option<&str>) -> Why {
-        why(answer, words)
     }
 }
 
@@ -137,8 +135,8 @@ pub fn json_in(text: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str(text.trim()) {
         return Some(v);
     }
-    let starts = text.match_indices(['{', '[']).map(|(i, _)| i).filter(|i| *i == 0 || text.as_bytes()[i - 1] == b'\n');
-    starts.filter_map(|i| serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>().next()?.ok()).last()
+    let mut starts = text.rmatch_indices(['{', '[']).map(|(i, _)| i).filter(|i| *i == 0 || text.as_bytes()[i - 1] == b'\n');
+    starts.find_map(|i| serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>().next()?.ok())
 }
 
 pub fn read_json(file: &Path) -> Value {

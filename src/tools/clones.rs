@@ -4,7 +4,7 @@ use super::{Ctx, FOLDERS, beside, diff, real, short};
 use crate::ask::Answer;
 use crate::board::{EDITED, Item, State};
 use crate::keep::{Job, staged};
-use crate::why::Why;
+use crate::why::{Why, why};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -54,7 +54,7 @@ fn one(c: &Ctx, clone: &Clone) {
     let status = git(c, clone, &["status", "--porcelain=v2", "--branch"]);
     if !status.good() {
         c.log(id, &status);
-        return c.fail(id, c.why(&status, None));
+        return c.fail(id, why(&status, None));
     }
     let said = |key: &str| status.out.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default().trim().to_string();
     let (before, branch) = (said("# branch.oid "), said("# branch.head "));
@@ -72,12 +72,12 @@ fn one(c: &Ctx, clone: &Clone) {
     let source = git(c, clone, &["for-each-ref", "--format=%(upstream:remotename) %(upstream:remoteref)", &branch]);
     let Some((remote, name)) = source.out.trim().split_once(' ') else {
         c.log(id, &source);
-        return c.fail(id, c.why(&source, None));
+        return c.fail(id, why(&source, None));
     };
     let newest = git(c, clone, &["ls-remote", remote, name]);
     c.log(id, &newest);
     if !newest.good() {
-        return c.fail(id, c.why(&newest, None));
+        return c.fail(id, why(&newest, None));
     }
     let Some(newest) = newest.out.split_whitespace().next() else {
         return c.fail(id, Why::yours(format!("Its source no longer has the branch {}.", name.trim_start_matches("refs/heads/")), None));
@@ -107,7 +107,7 @@ fn pull(c: &Ctx, clone: &Clone, before: &str) {
     let (after, status) = (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"]));
     let after = after.out.trim();
     if !pulled.good() {
-        c.fail(id, c.why(&pulled, None));
+        c.fail(id, why(&pulled, None));
     } else if !status.good() || edits(&status.out) || after == before || after.is_empty() {
         c.fail(id, Why::later("Only half of the new version arrived, so the old one stays."));
     } else {

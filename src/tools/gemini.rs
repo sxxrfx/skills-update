@@ -3,7 +3,7 @@
 use super::{Ctx, diff, read_json};
 use crate::board::{Item, State};
 use crate::keep::{Job, file, folder};
-use crate::why::{Why, explain};
+use crate::why::{Why, explain, why};
 use std::fs;
 use std::path::Path;
 
@@ -48,7 +48,7 @@ fn one(c: &Ctx, id: usize, name: &str, dir: &Path, signed: &Path) {
         c.undo(id, &job, &[0, 1], Why::later(""));
         c.board.set(id, State::Skipped("It has no source to update from.".into()));
     } else if !answer.good() {
-        c.undo(id, &job, &[0, 1], c.why(&answer, None));
+        c.undo(id, &job, &[0, 1], why(&answer, None));
     } else if let Some(line) = bad {
         c.undo(id, &job, &[0, 1], explain(line));
     } else if says("successfully updated") && !version(dir).is_empty() && !job.untouched(0) {

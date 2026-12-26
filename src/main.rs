@@ -53,7 +53,8 @@ fn main() -> ExitCode {
             return ExitCode::from(FAILED);
         }
     };
-    let app = App { past: store.load(), daily: daily::read(&home), now: sys::now(), home, store, json, paint: paint() };
+    let cut_off = verb != "--daily" && store.cut_off();
+    let app = App { past: store.load(), daily: daily::read(&home), now: sys::now(), cut_off, home, store, json, paint: paint() };
     ExitCode::from(match (names, args.as_slice()) {
         (Some(names), []) => app.update(&names, false),
         (Some(names), ["show"]) if names.len() == 1 => app.show(&names[0]),
@@ -94,6 +95,7 @@ struct App {
     past: Past,
     daily: Option<daily::Daily>,
     now: i64,
+    cut_off: bool,
     json: bool,
     paint: Paint,
 }
@@ -125,7 +127,7 @@ impl App {
     }
 
     fn last(&self) -> u8 {
-        let about = About { cut_off: self.store.cut_off(), agents: self.agents(), ..self.about() };
+        let about = About { cut_off: self.cut_off, agents: self.agents(), ..self.about() };
         if self.past.when == 0 {
             if self.json {
                 say(&pretty(&json!({"when": null})));

@@ -4,7 +4,7 @@ use super::{Ctx, diff, json_in, read_json, real};
 use crate::ask::{Answer, End};
 use crate::board::{Item, State};
 use crate::keep::{Job, at, entry, folder};
-use crate::why::Why;
+use crate::why::{Why, why};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -46,7 +46,7 @@ pub fn update(c: &Ctx) {
     let Some(Value::Array(all)) = json_in(&list.out) else {
         if let Some(i) = (!crate::sys::stopping()).then(|| c.add(Item::new(KIND, AGENT, "claude-plugins", ""))).flatten() {
             c.log(i, &list);
-            c.fail(i, c.why(&list, None));
+            c.fail(i, why(&list, None));
         }
         return;
     };
@@ -68,14 +68,14 @@ pub fn update(c: &Ctx) {
         });
         // Refreshing goes side by side. Updating goes one by one, because Claude keeps all plugins in one list.
         for (market, answer) in told {
-            let good = json_in(&answer.out).filter(|v| v["outcome"] == "ok").is_some();
+            let good = json_in(&answer.out).is_some_and(|v| v["outcome"] == "ok");
             for p in &by_market[&market] {
                 if good {
                     one(c, &places, &market, p);
                 } else {
                     c.log(p.on_board, &answer);
                     let words = json_in(&answer.out).and_then(|v| v["message"].as_str().map(str::to_string));
-                    c.fail(p.on_board, c.why(&answer, words.as_deref()));
+                    c.fail(p.on_board, why(&answer, words.as_deref()));
                 }
             }
         }
@@ -149,7 +149,7 @@ fn one(c: &Ctx, places: &Places, market: &str, p: &Plugin) {
         c.undo(id, &job, &[0, 1], Why::later(""));
         c.board.set(id, State::Skipped("Its update runs a command of its own. Look at it first with claude plugin update.".into()));
     } else if said["outcome"] != "ok" || !matches!(answer.end, End::Exit(_)) {
-        c.undo(id, &job, &[0, 1], c.why(&answer, said["message"].as_str()));
+        c.undo(id, &job, &[0, 1], why(&answer, said["message"].as_str()));
     } else if !filled || !place.is_dir() {
         c.undo(id, &job, &[0, 1], Why::yours("Part of it is missing on this computer. Install it again.", None));
     } else if !changed && said["updateOutcome"] == "updated" {

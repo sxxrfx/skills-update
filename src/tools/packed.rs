@@ -5,7 +5,7 @@ use crate::ask::{Answer, End};
 use crate::board::{EDITED, Item, State};
 use crate::keep::{Job, entry, folder, staged};
 use crate::sys::words_of;
-use crate::why::{Why, explain};
+use crate::why::{Why, explain, why};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -83,7 +83,9 @@ pub fn update(c: &Ctx, all: &[Packed]) {
             Err(_) => together.iter().for_each(|p| by_itself(c, &list, p)),
         }
     }
-    alone.iter().for_each(|p| by_itself(c, &list, p));
+    for p in alone {
+        by_itself(c, &list, p);
+    }
     with_skills(c, all);
 }
 
@@ -123,7 +125,7 @@ fn with_gh(c: &Ctx, job: Job, all: &[&Packed], numbered: bool) {
         if old {
             undo(Why::yours("gh is too old to update skills.", Some("brew upgrade gh")));
         } else if !matches!(answer.end, End::Exit(_)) {
-            undo(c.why(&answer, None));
+            undo(why(&answer, None));
         } else if let Some(why) = said("Failed to update", i).or_else(|| said("Not updating", i)).or_else(|| lost.get(p.repo.as_str()).cloned()) {
             undo(explain(&why));
         } else if updated {
@@ -131,7 +133,7 @@ fn with_gh(c: &Ctx, job: Job, all: &[&Packed], numbered: bool) {
         } else if spoke && !answer.all().contains(&format!("{} has no GitHub metadata", named(i))) {
             c.board.set(id, State::Unchanged);
         } else {
-            undo(c.why(&answer, None));
+            undo(why(&answer, None));
         }
     }
     c.close(job, &all.iter().map(|p| p.on_board).collect::<Vec<_>>());
@@ -221,9 +223,9 @@ fn judge(c: &Ctx, id: usize, answer: &Answer, row: Option<&Value>, listed: &Valu
     let whole = places.iter().all(|d| d.join("SKILL.md").metadata().is_ok_and(|m| m.len() > 0));
     let same = (0..places.len()).all(|i| job.untouched(i));
     let main = &places[0];
-    let (true, Some(row)) = (matches!(answer.end, End::Exit(_)), row) else { return undo(c.why(answer, None)) };
+    let (true, Some(row)) = (matches!(answer.end, End::Exit(_)), row) else { return undo(why(answer, None)) };
     match row["status"].as_str().unwrap_or_default() {
-        "failed" => undo(c.why(answer, row["error"].as_str())),
+        "failed" => undo(why(answer, row["error"].as_str())),
         "skipped" => {
             undo(Why::later(""));
             let why = row["reason"].as_str().unwrap_or("it did not say why").trim_end_matches('.');
