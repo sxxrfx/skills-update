@@ -5,8 +5,9 @@
 //! `calls` (what was asked). A line `NAME TEXT` in `unreachable` makes one source fail. Nothing here uses the network.
 //!
 //! A rule is `WORDS => ACTION; ACTION`, where WORDS is part of the command line. The actions are `slow MS`, `hang`,
-//! `hang-at N`, `die-at N`, `parent-at N`, `both-at N`, `fail TEXT`, `exit N`, `lie`, `stubborn`, `child` and
-//! `count`, which notes every step in the file `steps`.
+//! `hang-at N`, `die-at N`, `parent-at N`, `both-at N`, `fail TEXT`, `exit N`, `lie`, `stubborn`, `child`,
+//! `each MS`, which makes every step slow, `plan-then TEXT` and `errors TEXT`, which are what gh and codex say when
+//! they end too early, and `count`, which notes every step in the file `steps`.
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -89,6 +90,9 @@ fn step() {
     if at("hang-at") {
         hang();
     }
+    if let Some(ms) = has("each") {
+        std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+    }
 }
 
 fn append(file: &Path, line: &str) {
@@ -141,6 +145,7 @@ fn hash(text: &str) -> String {
 }
 
 /// A second process that keeps writing into the folder, as a tool's own helper might.
+#[expect(clippy::zombie_processes, reason = "it has to outlive this program")]
 fn helper(dir: &Path) {
     if has("child").is_some() {
         let script = format!("while :; do echo x >> '{}/late'; sleep 0.02; done", dir.display());
@@ -224,8 +229,11 @@ fn claude(world: &Path, home: &Path, args: &[&str]) -> i32 {
             };
             let old = all["plugins"][*id][0]["version"].as_str().unwrap().to_string();
             let done = |outcome: &str| {
-                println!("{}", json!({"command": "update", "outcome": "ok", "plugin": id, "message": "…",
-                    "updateOutcome": outcome, "oldVersion": old, "newVersion": newest}));
+                println!(
+                    "{}",
+                    json!({"command": "update", "outcome": "ok", "plugin": id, "message": "…",
+                    "updateOutcome": outcome, "oldVersion": old, "newVersion": newest})
+                );
                 0
             };
             if old == newest {
@@ -257,8 +265,13 @@ fn claude(world: &Path, home: &Path, args: &[&str]) -> i32 {
 
 fn codex(world: &Path, home: &Path, args: &[&str]) -> i32 {
     let markets = home.join(".codex/.tmp/marketplaces");
-    let mut names: Vec<String> = fs::read_dir(&markets).into_iter().flatten().flatten()
-        .map(|e| e.file_name().into_string().unwrap()).filter(|n| !n.starts_with('.')).collect();
+    let mut names: Vec<String> = fs::read_dir(&markets)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
     names.sort();
     match args {
         ["plugin", "marketplace", "list", "--json"] => {
@@ -275,6 +288,13 @@ fn codex(world: &Path, home: &Path, args: &[&str]) -> i32 {
             if let Some(text) = has("fail") {
                 eprintln!("Failed to upgrade marketplace `{}`: {text}\nError: 1 upgrade failure(s) occurred.", wanted[0]);
                 return 1;
+            }
+            if let Some(text) = has("errors") {
+                println!(
+                    "{}",
+                    json!({"selectedMarketplaces": wanted, "upgradedRoots": [], "errors": [{"marketplaceName": wanted[0], "message": text}]})
+                );
+                return 0;
             }
             for name in &wanted {
                 let (from, to) = (world.join("newest/codex").join(name), markets.join(name));
@@ -343,7 +363,10 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn with_marks(text: &str, repo: &str, path: &str) -> String {
-    let marks = format!("metadata:\n  github-repo: https://github.com/{repo}\n  github-path: {path}\n  github-ref: refs/heads/main\n  github-tree-sha: {}\n---\n", hash(text));
+    let marks = format!(
+        "metadata:\n  github-repo: https://github.com/{repo}\n  github-path: {path}\n  github-ref: refs/heads/main\n  github-tree-sha: {}\n---\n",
+        hash(text)
+    );
     let (head, body) = text[4..].split_once("---\n").unwrap();
     format!("---\n{head}{marks}{body}")
 }
@@ -360,17 +383,32 @@ fn gh(world: &Path, home: &Path, args: &[&str]) -> i32 {
     };
     let (mut code, mut said) = (0, false);
     let mut news = Vec::new();
-    let below = |d: &Path| -> Vec<PathBuf> { fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_type().unwrap().is_dir()).map(|e| e.path()).collect() };
+    let below = |d: &Path| -> Vec<PathBuf> {
+        fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_type().unwrap().is_dir()).map(|e| e.path()).collect()
+    };
     // It finds NAME/SKILL.md and one folder deeper, and names the deeper ones ABOVE/NAME.
-    let found = roots.iter().flat_map(|r| below(r).into_iter().flat_map(|d| if d.join("SKILL.md").exists() { vec![(r.clone(), d)] } else { below(&d).into_iter().map(|e| (r.clone(), e)).collect() })).collect::<Vec<_>>();
+    let found = roots
+        .iter()
+        .flat_map(|r| {
+            below(r).into_iter().flat_map(|d| {
+                if d.join("SKILL.md").exists() { vec![(r.clone(), d)] } else { below(&d).into_iter().map(|e| (r.clone(), e)).collect() }
+            })
+        })
+        .collect::<Vec<_>>();
     for (root, dir) in found {
         let Ok(text) = fs::read_to_string(dir.join("SKILL.md")) else { continue };
         let name = dir.strip_prefix(&root).unwrap().display().to_string();
         let Some(repo) = field(&text, "github-repo") else {
-            eprintln!("! {name} has no GitHub metadata. Run `gh skill update {name}` interactively to add metadata, or reinstall to enable updates");
+            eprintln!(
+                "! {name} has no GitHub metadata. Run `gh skill update {name}` interactively to add metadata, or reinstall to enable updates"
+            );
             continue;
         };
         let repo = repo.trim_start_matches("https://github.com/").to_string();
+        if !repo.contains('/') {
+            eprintln!("! Skipping {name}: invalid repository metadata: {repo}");
+            continue;
+        }
         if let Some(text) = unreachable(world, &repo) {
             // The real one names one skill of a repository it cannot reach, and stays silent about the others.
             if !std::mem::replace(&mut said, true) {
@@ -389,6 +427,16 @@ fn gh(world: &Path, home: &Path, args: &[&str]) -> i32 {
         return code;
     }
     let lock = home.join(".agents/.skill-lock.json");
+    eprintln!("\n{} update(s) available:", news.len());
+    if let Some(text) = has("plan-then") {
+        eprintln!("{text}");
+        return 1;
+    }
+    for (name, repo, _, dir, newest) in &news {
+        let old = fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        println!("  • {name} ({repo}) {} > {} [main]", &field(&old, "github-tree-sha").unwrap()[..7], &hash(newest)[..7]);
+    }
+    eprintln!();
     for (name, repo, from, dir, newest) in news {
         let short = name.rsplit('/').next().unwrap();
         if world.join("breaks").join(short).exists() {
@@ -414,9 +462,20 @@ fn gh(world: &Path, home: &Path, args: &[&str]) -> i32 {
         // The folder stays, and what is in it moves out and in one by one.
         let old = dir.with_file_name(format!(".{short}.gh-skill-backup-1"));
         fs::create_dir_all(&old).unwrap();
-        for e in fs::read_dir(&dir).unwrap().flatten() {
+        let mut moved = Vec::new();
+        let stuck = fs::read_dir(&dir).unwrap().flatten().find_map(|e| {
             step();
-            fs::rename(e.path(), old.join(e.file_name())).unwrap();
+            moved.push(e.file_name());
+            fs::rename(e.path(), old.join(e.file_name()))
+                .err()
+                .map(|why| format!("could not move {} aside: {why}", e.file_name().display()))
+        });
+        if let Some(why) = stuck {
+            moved.iter().for_each(|f| drop(fs::rename(old.join(f), dir.join(f))));
+            let _ = (fs::remove_dir_all(&old), fs::remove_dir_all(&staged));
+            eprintln!("X Failed to update {name}: {why}");
+            code = 1;
+            continue;
         }
         for e in fs::read_dir(&staged).unwrap().flatten() {
             step();
@@ -432,7 +491,8 @@ fn gh(world: &Path, home: &Path, args: &[&str]) -> i32 {
 
 fn skills(world: &Path, home: &Path, args: &[&str]) -> i32 {
     let Some(at) = args.iter().position(|a| *a == "update") else { return 2 };
-    let lock = home.join(".agents/.skill-lock.json");
+    let lock = std::env::var_os("XDG_STATE_HOME")
+        .map_or(home.join(".agents/.skill-lock.json"), |d| PathBuf::from(d).join("skills/.skill-lock.json"));
     let mut all = read_json(&lock);
     let names: Vec<&str> = args[at + 1..].iter().copied().filter(|a| !a.starts_with('-')).collect();
     let tracked: Vec<String> = all["skills"].as_object().map(|s| s.keys().cloned().collect()).unwrap_or_default();
@@ -457,6 +517,15 @@ fn skills(world: &Path, home: &Path, args: &[&str]) -> i32 {
         let _ = fs::remove_dir_all(&to);
         copy_slowly(&from, &to);
         helper(&to);
+        // Other agents get a link to that folder. Whatever else they had under the name makes way for it.
+        for other in [".claude/skills", ".cursor/skills"].map(|d| home.join(d).join(name)) {
+            if fs::symlink_metadata(&other).is_ok() && fs::canonicalize(&other).ok() != fs::canonicalize(&to).ok() {
+                step();
+                let _ = fs::remove_file(&other).or_else(|_| fs::remove_dir_all(&other));
+                step();
+                symlink(&to, &other).unwrap();
+            }
+        }
         all["skills"][name]["skillFolderHash"] = json!(hash(&newest));
         step();
         put(&lock.with_extension("tmp"), serde_json::to_string_pretty(&all).unwrap());
@@ -526,15 +595,24 @@ fn make(dir: &Path, scene: &str) {
     if scene == "empty" {
         return;
     }
-    for (name, from, to) in [("team/team-handbook", "3.2.0", "3.3.0"), ("data/sql-coach", "1.4.0", "1.5.0"), ("words/release-notes", "2.0.1", "2.1.0"),
-        ("data/pdf-tools", "1.0.0", "1.0.0"), ("data/api-docs", "1.3.1", "1.3.1"), ("words/commit-words", "1.6.2", "1.6.2"), ("data/csv-doctor", "1.4.0", "1.4.0")] {
+    for (name, from, to) in [
+        ("team/team-handbook", "3.2.0", "3.3.0"),
+        ("data/sql-coach", "1.4.0", "1.5.0"),
+        ("words/release-notes", "2.0.1", "2.1.0"),
+        ("data/pdf-tools", "1.0.0", "1.0.0"),
+        ("data/api-docs", "1.3.1", "1.3.1"),
+        ("words/commit-words", "1.6.2", "1.6.2"),
+        ("data/csv-doctor", "1.4.0", "1.4.0"),
+    ] {
         add(dir, "claude", name, from, to);
     }
     add(dir, "gemini", "map-maker", "0.8.2", "0.8.2");
     add(dir, "gemini", "unit-names", "1.0.0", "1.0.0");
     add(dir, "codex", "shell-safety", "1.0.0", "1.0.0");
     add(dir, "clone", ".codex/skills/tidy-tests", "one", "two");
-    for name in [".claude/skills/my-notes", ".claude/skills/regex-tutor", ".codex/skills/log-reader", ".config/opencode/skills/recipe-cards"] {
+    for name in
+        [".claude/skills/my-notes", ".claude/skills/regex-tutor", ".codex/skills/log-reader", ".config/opencode/skills/recipe-cards"]
+    {
         add(dir, "clone", name, "one", "one");
     }
     put(&home.join(".claude/skills/my-notes/guide/a.md"), "my own words\n");
@@ -545,7 +623,10 @@ fn make(dir: &Path, scene: &str) {
         add(dir, "skills", name, "one", "one");
     }
     if scene == "usual" {
-        append(&dir.join("world/unreachable"), "team Failed to clone marketplace repository: fatal: could not read Username for 'https://github.com': terminal prompts disabled");
+        append(
+            &dir.join("world/unreachable"),
+            "team Failed to clone marketplace repository: fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        );
         append(&dir.join("world/unreachable"), "map-maker connect ETIMEDOUT 203.0.113.7:443");
     }
 }
@@ -553,7 +634,10 @@ fn make(dir: &Path, scene: &str) {
 /// Four files that all name their version, so a folder with a mix of two versions is easy to spot.
 fn write_skill(dir: &Path, name: &str, version: &str) {
     let name = name.rsplit('/').next().unwrap();
-    put(&dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: Made up.\n---\n# {name}\n\nVersion {version}\n\nAsk for the table layout first.\n"));
+    put(
+        &dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: Made up.\n---\n# {name}\n\nVersion {version}\n\nAsk for the table layout first.\n"),
+    );
     for f in ["guide/a.md", "guide/b.md", &format!("run-{version}.sh")] {
         put(&dir.join(f), format!("Version {version}\n"));
     }
@@ -561,7 +645,11 @@ fn write_skill(dir: &Path, name: &str, version: &str) {
 
 /// Gives a marketplace a commit that stands for everything in it.
 fn stamp(root: &Path) -> String {
-    let all: String = files(root).iter().filter(|f| !f.ends_with(".gcs-sha")).map(|f| format!("{} {}", f.display(), fs::read_to_string(f).unwrap())).collect();
+    let all: String = files(root)
+        .iter()
+        .filter(|f| !f.ends_with(".gcs-sha"))
+        .map(|f| format!("{} {}", f.display(), fs::read_to_string(f).unwrap()))
+        .collect();
     let sha = hash(&all.replace(&root.display().to_string(), ""));
     put(&root.join(".gcs-sha"), &sha);
     sha
@@ -577,7 +665,13 @@ fn set(file: &Path, change: impl FnOnce(&mut Value)) {
 }
 
 fn run_git(dir: &Path, args: &[&str]) {
-    let env = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com")];
+    let env = [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@example.com"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@example.com"),
+    ];
     let done = Command::new("/usr/bin/git").arg("-C").arg(dir).args(args).envs(env).output().unwrap();
     assert!(done.status.success(), "{args:?} {}", String::from_utf8_lossy(&done.stderr));
 }
@@ -591,7 +685,10 @@ fn add(dir: &Path, kind: &str, name: &str, from: &str, to: &str) {
             let plugins = home.join(".claude/plugins");
             let make = |root: &Path, version: &str| {
                 write_skill(&root.join("plugins").join(plugin).join("skills").join(plugin), plugin, version);
-                put(&root.join("plugins").join(plugin).join(".claude-plugin/plugin.json"), json!({"name": plugin, "version": version}).to_string());
+                put(
+                    &root.join("plugins").join(plugin).join(".claude-plugin/plugin.json"),
+                    json!({"name": plugin, "version": version}).to_string(),
+                );
                 set(&root.join(".claude-plugin/marketplace.json"), |m| {
                     m["name"] = json!(market);
                     let row = json!({"name": plugin, "source": format!("./plugins/{plugin}")});
@@ -680,14 +777,18 @@ fn check(dir: &Path) -> Value {
     let home = dir.join("home");
     let mut out = json!({});
     let whole = |folder: &Path| -> Result<String, String> {
-        let found: Vec<_> = files(folder).into_iter().filter(|f| {
-            let n = f.file_name().unwrap().to_string_lossy();
-            n == "SKILL.md" || n.ends_with(".md") || n.ends_with(".sh") || n == "late"
-        }).collect();
+        let found: Vec<_> = files(folder)
+            .into_iter()
+            .filter(|f| {
+                let n = f.file_name().unwrap().to_string_lossy();
+                n == "SKILL.md" || n.ends_with(".md") || n.ends_with(".sh") || n == "late"
+            })
+            .collect();
         if found.is_empty() {
             return Err("missing".into());
         }
-        let version = |f: &PathBuf| fs::read_to_string(f).unwrap_or_default().lines().find_map(|l| l.strip_prefix("Version ")).map(str::to_string);
+        let version =
+            |f: &PathBuf| fs::read_to_string(f).unwrap_or_default().lines().find_map(|l| l.strip_prefix("Version ")).map(str::to_string);
         let first = found.iter().find(|f| f.ends_with("SKILL.md")).and_then(version).ok_or("half: no SKILL.md")?;
         let edited = found.iter().any(|f| fs::read_to_string(f).is_ok_and(|t| t.contains("my own words")));
         if found.len() != 4 || (!edited && found.iter().any(|f| version(f).as_ref() != Some(&first))) {
@@ -697,7 +798,8 @@ fn check(dir: &Path) -> Value {
     };
     let mut say = |name: &str, r: Result<String, String>| out[name] = json!(r.unwrap_or_else(|e| format!("BROKEN {e}")));
     let list = |d: &Path| -> Vec<(String, PathBuf)> {
-        let mut all: Vec<_> = fs::read_dir(d).into_iter().flatten().flatten().map(|e| (e.file_name().into_string().unwrap(), e.path())).collect();
+        let mut all: Vec<_> =
+            fs::read_dir(d).into_iter().flatten().flatten().map(|e| (e.file_name().into_string().unwrap(), e.path())).collect();
         all.sort();
         all
     };
@@ -705,11 +807,18 @@ fn check(dir: &Path) -> Value {
     if record.exists() {
         match read_json(&record)["plugins"].as_object() {
             None => say("Claude's list", Err("cannot be read".into())),
-            Some(all) => for (id, e) in all {
-                let name = id.split('@').next().unwrap();
-                let folder = PathBuf::from(e[0]["installPath"].as_str().unwrap());
-                say(name, whole(&folder).and_then(|v| if json!(v) == e[0]["version"] { Ok(v) } else { Err(format!("list says {}, folder says {v}", e[0]["version"])) }));
-            },
+            Some(all) => {
+                for (id, e) in all {
+                    let name = id.split('@').next().unwrap();
+                    let folder = PathBuf::from(e[0]["installPath"].as_str().unwrap());
+                    say(
+                        name,
+                        whole(&folder).and_then(|v| {
+                            if json!(v) == e[0]["version"] { Ok(v) } else { Err(format!("list says {}, folder says {v}", e[0]["version"])) }
+                        }),
+                    );
+                }
+            }
         }
     }
     for n in fs::read_dir(dir.join("world/newest/codex")).into_iter().flatten().flatten() {
@@ -720,8 +829,12 @@ fn check(dir: &Path) -> Value {
     for n in fs::read_dir(dir.join("world/newest/gemini")).into_iter().flatten().flatten() {
         let name = n.file_name().into_string().unwrap();
         let signed = store["signature"] == json!(hash(&store["store"].to_string()));
-        say(&name, whole(&home.join(".gemini/extensions").join(&name)).and_then(|v|
-            if signed && store["store"][&name] == json!(hash(&v)) { Ok(v) } else { Err("its signature does not fit".into()) }));
+        say(
+            &name,
+            whole(&home.join(".gemini/extensions").join(&name)).and_then(|v| {
+                if signed && store["store"][&name] == json!(hash(&v)) { Ok(v) } else { Err("its signature does not fit".into()) }
+            }),
+        );
     }
     let lock = home.join(".agents/.skill-lock.json");
     let locked = read_json(&lock);
@@ -749,7 +862,10 @@ fn check(dir: &Path) -> Value {
         for (name, path) in list(&dir.join("world/newest").join(kind)) {
             if locked["skills"][&name].is_null() {
                 say(&name, Err("no longer in the skills list".into()));
-            } else if kind == "skills" && let Ok(text) = fs::read_to_string(home.join(".agents/skills").join(&name).join("SKILL.md")) && locked["skills"][&name]["skillFolderHash"] != json!(hash(&text)) {
+            } else if kind == "skills"
+                && let Ok(text) = fs::read_to_string(home.join(".agents/skills").join(&name).join("SKILL.md"))
+                && locked["skills"][&name]["skillFolderHash"] != json!(hash(&text))
+            {
                 say(&name, Err("the list names another version".into()));
             } else if kind == "skills" && !home.join(".agents/skills").join(&name).exists() {
                 say(&name, Err("missing".into()));

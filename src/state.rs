@@ -1,6 +1,6 @@
 //! What the program remembers between runs, in one file that is always replaced as a whole.
 use crate::board::{Item, State};
-use crate::keep::recover;
+use crate::keep::{Stuck, any_open, recover};
 use crate::sys;
 use crate::why::Why;
 use serde_json::{Value, json};
@@ -35,14 +35,22 @@ impl Row {
     }
 
     fn to_json(&self) -> Value {
-        let mut row = json!({"name": self.name, "agent": self.agent, "kind": self.kind, "version": self.version, "state": word(&self.state)});
+        let mut row =
+            json!({"name": self.name, "agent": self.agent, "kind": self.kind, "version": self.version, "state": word(&self.state)});
         match &self.state {
             State::Updated { from, to } => (row["from"], row["to"]) = (json!(from), json!(to)),
             State::Skipped(why) => row["why"] = json!(why),
             State::Failed(why) => row["why"] = why.to_json(),
             _ => {}
         }
-        for (key, value) in [("at", json!(self.at)), ("days", json!(self.days)), ("seen", json!(self.seen)), ("log", json!(self.log)), ("diff", json!(self.diff)), ("memo", json!(self.memo))] {
+        for (key, value) in [
+            ("at", json!(self.at)),
+            ("days", json!(self.days)),
+            ("seen", json!(self.seen)),
+            ("log", json!(self.log)),
+            ("diff", json!(self.diff)),
+            ("memo", json!(self.memo)),
+        ] {
             row[key] = value;
         }
         row
@@ -103,7 +111,13 @@ pub struct Past {
     pub tools: Vec<String>,
     /// The folders a terminal looks for commands in. The daily run has no terminal, so it uses these.
     pub path: String,
+    /// What a terminal has set about where the tools keep their things, for the same reason.
+    pub settings: Vec<(String, String)>,
 }
+
+/// Where the tools keep their things. Nothing in here is a secret.
+const SETTINGS: [&str; 7] =
+    ["XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GH_CONFIG_DIR", "PNPM_HOME"];
 
 /// What one run was.
 pub struct Run {
@@ -120,6 +134,21 @@ impl Past {
         self.rows.iter().map(Row::to_json).collect()
     }
 
+    /// Remembers what this terminal has set.
+    pub fn learn(&mut self) {
+        self.path = std::env::var("PATH").unwrap_or_default();
+        self.settings =
+            SETTINGS.iter().filter_map(|k| Some(((*k).to_string(), std::env::var(k).ok().filter(|v| !v.is_empty())?))).collect();
+    }
+
+    /// Gives the daily run what a terminal has set.
+    pub fn use_settings(&self) {
+        for (key, value) in self.settings.iter().filter(|(k, _)| SETTINGS.contains(&k.as_str()) && std::env::var_os(k).is_none()) {
+            // SAFETY: the program has only one thread when this is called, right after it started.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+
     /// Adds a run. What the daily run updated stays news until someone has seen it.
     pub fn add(&mut self, run: &Run) {
         let today = day(run.now);
@@ -132,12 +161,9 @@ impl Past {
         self.days.retain(|d| d.number > today - 14);
         let rows: Vec<Row> = run.items.iter().map(|i| self.row(i, run)).collect();
         if run.named {
-            for row in rows {
-                match self.rows.iter_mut().find(|r| same(r, &row.name, &row.kind, &row.agent)) {
-                    Some(old) => *old = row,
-                    None => self.rows.push(row),
-                }
-            }
+            // Everything of this name was tried, so all of it is replaced together.
+            self.rows.retain(|old| !rows.iter().any(|r| same(r, &old.name, &old.kind, &old.agent)));
+            self.rows.extend(rows);
         } else {
             self.rows = rows;
             if run.items.iter().all(|i| i.state != State::NotTried) {
@@ -167,11 +193,14 @@ impl Past {
         match (&mut row.state, news, past) {
             (State::Unchanged | State::NotTried, Some(p), _) => (row.state, row.at, row.diff) = (p.state.clone(), p.at, p.diff.clone()),
             (State::Updated { from, .. }, Some(Row { state: State::Updated { from: first, .. }, .. }), _) => from.clone_from(first),
-            (State::Failed(_), _, Some(p)) if matches!(p.state, State::Failed(_)) => row.days = p.days + u64::from(day(p.at) != day(run.now)),
+            (State::Failed(_), _, Some(p)) if matches!(p.state, State::Failed(_)) => {
+                row.days = p.days + u64::from(day(p.at) != day(run.now))
+            }
             (State::Failed(_), ..) => row.days = 1,
             _ => {}
         }
-        if i.state == State::NotTried {
+        // What nobody could look at this time is remembered as it was.
+        if row.memo.is_empty() {
             row.memo = past.map(|p| p.memo.clone()).unwrap_or_default();
         }
         row
@@ -187,14 +216,23 @@ pub fn day(at: i64) -> i64 {
     (at + sys::local(at).tm_gmtoff).div_euclid(86_400)
 }
 
+/// What an earlier run left behind.
+#[derive(Clone, Debug)]
+pub struct Left {
+    /// It ended before it was done.
+    pub cut_off: bool,
+    /// What could not be put back this time either.
+    pub stuck: Vec<Stuck>,
+}
+
 pub struct Store {
     pub dir: PathBuf,
 }
 
 impl Store {
+    /// Always the same folder, whatever a terminal has set. The daily run sees none of that, and both need one lock.
     pub fn open(home: &Path) -> io::Result<Store> {
-        let base = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()).map_or_else(|| home.join(".local/state"), PathBuf::from);
-        let dir = base.join("skills-update");
+        let dir = home.join(".local/state/skills-update");
         fs::create_dir_all(dir.join("open"))?;
         Ok(Store { dir })
     }
@@ -215,15 +253,24 @@ impl Store {
             when: all["when"].as_i64().unwrap_or(0),
             full: all["full"].as_i64().unwrap_or(0),
             count: all["count"].as_u64().unwrap_or(0),
-            days: list("days").iter().filter_map(|d| Some(Day { number: d["day"].as_i64()?, updated: d["updated"].as_u64()?, failed: d["failed"].as_u64()? })).collect(),
+            days: list("days")
+                .iter()
+                .filter_map(|d| Some(Day { number: d["day"].as_i64()?, updated: d["updated"].as_u64()?, failed: d["failed"].as_u64()? }))
+                .collect(),
             tools: list("tools").iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
             path: all["path"].as_str().unwrap_or_default().to_string(),
+            settings: all["settings"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect(),
         }
     }
 
     pub fn save(&self, p: &Past) -> io::Result<()> {
         let days: Vec<Value> = p.days.iter().map(|d| json!({"day": d.number, "updated": d.updated, "failed": d.failed})).collect();
-        let all = json!({"when": p.when, "full": p.full, "count": p.count, "days": days, "tools": p.tools, "path": p.path, "skills": p.raw_rows()});
+        let all = json!({"when": p.when, "full": p.full, "count": p.count, "days": days, "tools": p.tools, "path": p.path, "settings": p.settings.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(), "skills": p.raw_rows()});
         sys::write_whole(&self.file(), &all.to_string())
     }
 
@@ -240,20 +287,25 @@ impl Store {
         let _ = fs::remove_file(self.running());
     }
 
-    /// Whether the last run ended without finishing, and none is busy now. What it left half done is put back at once,
-    /// so a new terminal is enough and nobody has to wait for the next run.
-    pub fn cut_off(&self) -> bool {
-        let Ok(note) = fs::read_to_string(self.running()) else { return false };
-        let lives = note.split_once(' ').is_some_and(|(pid, then)| pid.parse().ok().and_then(sys::began).is_some_and(|began| began.to_string() == then));
+    /// Puts back what an earlier run left behind, when none is busy now. So a new terminal is enough, and nobody has to
+    /// wait for the next run.
+    pub fn look(&self) -> Option<Left> {
+        let note = fs::read_to_string(self.running()).ok();
+        if note.is_none() && !any_open(&self.dir) {
+            return None;
+        }
+        let (cut_off, note) = (note.is_some(), note.unwrap_or_default());
+        let lives = note
+            .split_once(' ')
+            .is_some_and(|(pid, then)| pid.parse().ok().and_then(sys::began).is_some_and(|began| began.to_string() == then));
         // A tool that was just being started when its run was killed holds the lock until it has noted its number.
         let tries = if lives { 1 } else { 400 };
         for _ in 0..tries {
             if let Ok(Some(_lock)) = self.lock() {
-                recover(&self.dir);
-                return true;
+                return Some(Left { cut_off, stuck: recover(&self.dir) });
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        false
+        None
     }
 }

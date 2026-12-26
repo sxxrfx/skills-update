@@ -89,14 +89,55 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
     if end.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&end.stderr).trim().to_string())) }
 }
 
-/// Removes a file, a link or a folder, and is content when there is nothing.
+/// Removes a file, a link or a folder, and is content when there is nothing. A copy of something locked is locked too,
+/// so that is undone when it is in the way.
 pub fn remove(path: &Path) -> io::Result<()> {
-    let gone = match fs::symlink_metadata(path) {
+    let gone = || match fs::symlink_metadata(path) {
         Err(e) => Err(e),
         Ok(m) if m.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
     };
-    gone.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    let denied = |e: io::Error| if e.kind() == io::ErrorKind::PermissionDenied { unlock(path).and_then(|()| gone()) } else { Err(e) };
+    gone().or_else(denied).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+}
+
+fn unlock(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let m = fs::symlink_metadata(path)?;
+    #[cfg(target_os = "macos")]
+    if std::os::macos::fs::MetadataExt::st_flags(&m) != 0 {
+        let path = c_path(path)?;
+        // SAFETY: a valid C string that outlives the call.
+        done(unsafe { libc::lchflags(path.as_ptr(), 0) })?;
+    }
+    if m.is_dir() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        fs::read_dir(path)?.try_for_each(|e| unlock(&e?.path()))?;
+    }
+    Ok(())
+}
+
+/// Whether everything in a folder can be deleted. Someone may have locked a file, or closed a folder to writing.
+pub fn can_empty(place: &Path) -> bool {
+    let Ok(m) = fs::symlink_metadata(place) else { return false };
+    #[cfg(target_os = "macos")]
+    if std::os::macos::fs::MetadataExt::st_flags(&m) & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND) != 0 {
+        return false;
+    }
+    // SAFETY: a valid C string that outlives the call.
+    let open = || c_path(place).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK | libc::X_OK) } == 0);
+    !m.is_dir() || open() && fs::read_dir(place).is_ok_and(|mut all| all.all(|e| e.is_ok_and(|e| can_empty(&e.path()))))
+}
+
+/// Whether two folders can trade places, which only works on one disk.
+#[cfg(not(feature = "steps"))]
+pub fn on_disk(m: &fs::Metadata, disk: u64) -> bool {
+    m.dev() == disk
+}
+
+#[cfg(feature = "steps")]
+pub fn on_disk(m: &fs::Metadata, disk: u64) -> bool {
+    m.dev() == disk && std::env::var_os("STEP_FAR").is_none()
 }
 
 /// Writes a file so that a reader finds the old text or the new text, never a part.
@@ -125,7 +166,11 @@ pub fn files(dir: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
                 Err(gone) if gone.kind() == io::ErrorKind::NotFound => continue,
                 details => (e.path(), details?),
             };
-            if details.is_dir() { queue.push(path) } else if path.file_name().is_some_and(|n| n != ".DS_Store") { found.push((path, details)) }
+            if details.is_dir() {
+                queue.push(path)
+            } else if path.file_name().is_some_and(|n| n != ".DS_Store") {
+                found.push((path, details))
+            }
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -153,9 +198,20 @@ pub fn words_of(dir: &Path) -> io::Result<String> {
     let mut hash = Hash::new();
     for (path, m) in files(dir)? {
         hash.add(path.strip_prefix(dir).unwrap_or(&path).as_os_str().as_bytes());
-        if m.is_symlink() { hash.add(fs::read_link(&path)?.as_os_str().as_bytes()) } else if m.is_file() { hash.add(&fs::read(&path)?) }
+        if m.is_symlink() {
+            hash.add(fs::read_link(&path)?.as_os_str().as_bytes())
+        } else if m.is_file() {
+            hash.add(&fs::read(&path)?)
+        }
     }
     Ok(hash.text())
+}
+
+/// A short name for a long one, without letters that a disk may refuse.
+pub fn number_of(text: &str) -> String {
+    let mut hash = Hash::new();
+    hash.add(text.as_bytes());
+    hash.text()
 }
 
 struct Hash(u64);

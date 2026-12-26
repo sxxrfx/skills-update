@@ -59,16 +59,39 @@ pub fn explain(text: &str) -> Why {
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
     let who = if low.contains("github") { "GitHub" } else { "Its server" };
     let sign_in = (who == "GitHub").then_some("gh auth login");
-    if has(&["could not resolve host", "enotfound", "eai_again", "getaddrinfo", "network is unreachable", "enetunreach", "no such host", "error connecting to"]) {
+    if has(&[
+        "could not resolve host",
+        "enotfound",
+        "eai_again",
+        "getaddrinfo",
+        "network is unreachable",
+        "enetunreach",
+        "no such host",
+        "error connecting to",
+    ]) {
         return Why { offline: true, ..Why::later("Its server could not be found.") };
     }
-    if has(&["could not read username", "could not read password", "authentication failed", "terminal prompts disabled", "gh auth login", "bad credentials", "http 401"]) {
+    if has(&[
+        "could not read username",
+        "could not read password",
+        "authentication failed",
+        "terminal prompts disabled",
+        "gh auth login",
+        "bad credentials",
+        "http 401",
+    ]) {
         return Why::yours(format!("{who} asked for a password."), sign_in);
     }
     if has(&["permission denied (publickey", "host key verification failed", "ssh authentication failed"]) {
         return Why::yours(format!("{who} did not accept your SSH key."), None);
     }
-    if has(&["repository not found", "does not appear to be a git repository", "http 404", "not found (http 404", "is not the repository it was installed from"]) {
+    if has(&[
+        "repository not found",
+        "does not appear to be a git repository",
+        "http 404",
+        "not found (http 404",
+        "is not the repository it was installed from",
+    ]) {
         return Why::yours("Its source is gone, or you may no longer see it.", None);
     }
     if has(&["rate limit", "http 429", "too many requests"]) {
@@ -77,7 +100,20 @@ pub fn explain(text: &str) -> Why {
     if has(&["no space left"]) {
         return Why::yours("The disk is full.", None);
     }
-    if has(&["etimedout", "timed out", "timeout", "econnrefused", "connection refused", "econnreset", "connection reset", "could not connect", "couldn't connect", "failed to connect", "http 50", "the remote end hung up"]) {
+    if has(&[
+        "etimedout",
+        "timed out",
+        "timeout",
+        "econnrefused",
+        "connection refused",
+        "econnreset",
+        "connection reset",
+        "could not connect",
+        "couldn't connect",
+        "failed to connect",
+        "http 50",
+        "the remote end hung up",
+    ]) {
         return Why::later("Its server did not answer.");
     }
     if has(&["not possible to fast-forward", "diverging branches", "diverged"]) {
@@ -89,7 +125,10 @@ pub fn explain(text: &str) -> Why {
 /// The line that names the error, since the very last one is often a progress bar.
 fn sentence(text: &str) -> String {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let bad = |l: &&&str| { let l = l.to_lowercase(); ["error", "fail", "fatal", "denied", "invalid", "cannot", "✘"].iter().any(|w| l.contains(w)) };
+    let bad = |l: &&&str| {
+        let l = l.to_lowercase();
+        ["error", "fail", "fatal", "denied", "invalid", "cannot", "✘"].iter().any(|w| l.contains(w))
+    };
     let Some(line) = lines.iter().rfind(bad).or(lines.last()) else { return "It failed without saying why.".into() };
     let line = line.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_start_matches("Error: ").trim_start_matches("fatal: ");
     let mut short: String = line.chars().take(90).collect();

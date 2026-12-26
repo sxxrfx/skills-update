@@ -1,6 +1,6 @@
 //! What a person reads: what failed, what changed, and a count for the rest, on one screen.
 use crate::board::{EDITED, State};
-use crate::state::{Past, Row, day, word};
+use crate::state::{Left, Past, Row, day, word};
 use crate::sys;
 use crate::why::Why;
 use serde_json::{Value, json};
@@ -98,8 +98,10 @@ pub struct About {
     pub fresh: bool,
     /// The daily run is on and has not run for this many days, and why.
     pub missed: Option<(i64, &'static str)>,
-    /// The last run was ended before it was done.
-    pub cut_off: bool,
+    /// What an earlier run left behind.
+    pub left: Option<Left>,
+    /// Names that nobody knows.
+    pub unknown: Vec<String>,
     pub agents: Vec<&'static str>,
 }
 
@@ -122,7 +124,8 @@ pub fn clock((h, m): (u32, u32)) -> String {
 
 /// "today at 10:00"
 pub fn when(at: i64, now: i64) -> String {
-    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const MONTHS: [&str; 12] =
+        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let tm = sys::local(at);
     let date = match day(now) - day(at) {
         0 => "today".to_string(),
@@ -132,8 +135,39 @@ pub fn when(at: i64, now: i64) -> String {
     format!("{date} at {:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
+/// How many columns a terminal uses for a letter.
+fn columns(c: char) -> usize {
+    match u32::from(c) {
+        0x300..=0x36f | 0x200b..=0x200f | 0xfe00..=0xfe0f => 0,
+        0x1100..=0x115f
+        | 0x2e80..=0xa4cf
+        | 0xac00..=0xd7a3
+        | 0xf900..=0xfaff
+        | 0xfe30..=0xfe6f
+        | 0xff00..=0xff60
+        | 0xffe0..=0xffe6
+        | 0x1f300..=0x1f64f
+        | 0x1f680..=0x1f6ff
+        | 0x1f900..=0x1f9ff
+        | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
+}
+
+fn wide(text: &str) -> usize {
+    text.chars().map(columns).sum()
+}
+
 fn cut(name: &str, most: usize) -> String {
-    if name.chars().count() <= most { name.to_string() } else { name.chars().take(most.saturating_sub(1)).chain(['…']).collect() }
+    if wide(name) <= most {
+        return name.to_string();
+    }
+    let mut room = most.saturating_sub(1);
+    name.chars().take_while(|c| room.checked_sub(columns(*c)).map(|left| room = left).is_some()).chain(['…']).collect()
+}
+
+fn pad(text: &str, width: usize) -> String {
+    text.to_string() + &" ".repeat(width.saturating_sub(wide(text)))
 }
 
 /// A line of words that never breaks a command in two, and goes on under its own start.
@@ -150,7 +184,7 @@ impl Flow {
     }
 
     fn word(mut self, shown: &str, painted: &str) -> Flow {
-        let long = shown.chars().count();
+        let long = wide(shown);
         if self.at > self.indent && self.at + 1 + long > self.width {
             let _ = write!(self.text, "\n{}", " ".repeat(self.indent));
             self.at = self.indent;
@@ -212,8 +246,8 @@ pub fn answer(rows: &[&Row], a: &About) -> String {
         out += &Flow::new("  ", 2, 2, p).plain(cause).word(&fix, &p.command(&fix)).end();
         out.push('\n');
     }
-    if a.cut_off {
-        out += &(cut_off(p) + "\nBefore that:\n\n");
+    if let Some(l) = &a.left {
+        out += &(left(p, l) + "\nBefore that:\n\n");
     }
     if rows.is_empty() {
         return out + &nothing_there(a);
@@ -229,13 +263,14 @@ pub fn answer(rows: &[&Row], a: &About) -> String {
     let offline = |r: &&Row| matches!(&r.state, State::Failed(why) if why.offline);
     if !failed.is_empty() && updated.is_empty() && same.is_empty() && left.is_empty() && failed.iter().all(offline) {
         out += &(p.plate("No internet, so nothing was updated") + "\n");
-        let were = if rows.len() == 1 { "Your skill is as it was.".into() } else { format!("Your {} skills are as they were.", rows.len()) };
+        let were =
+            if rows.len() == 1 { "Your skill is as it was.".into() } else { format!("Your {} skills are as they were.", rows.len()) };
         let next = again(a).map_or("Try it again later.".into(), |when| format!("It is tried again {when}."));
         return out + &line(p).plain(&were).plain(&next).end();
     }
-    let longest = failed.iter().chain(&updated).map(|r| r.name.chars().count()).max().unwrap_or(0);
+    let longest = failed.iter().chain(&updated).map(|r| wide(&r.name)).max().unwrap_or(0);
     let column = if p.width.is_some() { longest.min(33) + 3 } else { longest + 3 };
-    let name = |r: &Row| format!("{:<1$}", cut(&r.name, column - 2), column);
+    let name = |r: &Row| pad(&cut(&r.name, column - 2), column);
     if !failed.is_empty() {
         out += &(p.plate(&format!("{} failed", failed.len())) + "\n");
         for r in &failed {
@@ -250,7 +285,13 @@ pub fn answer(rows: &[&Row], a: &About) -> String {
     if !updated.is_empty() {
         out += &news(&updated, a, 16_usize.saturating_sub(failed.len()).max(4), &name);
     } else if failed.is_empty() && left.is_empty() {
-        let head = if a.named && skipped.is_empty() { format!("{} did not change", words(&rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>())) } else if a.named { "Left alone".into() } else { "Nothing new".into() };
+        let head = if a.named && skipped.is_empty() {
+            format!("{} did not change", words(&rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>()))
+        } else if a.named {
+            "Left alone".into()
+        } else {
+            "Nothing new".into()
+        };
         out += &(p.plate(&head) + "\n");
     }
     out + &rest(&same, &skipped, &left, a)
@@ -267,13 +308,16 @@ fn news(updated: &[&Row], a: &About, room: usize, name: &dyn Fn(&Row) -> String)
     out.push('\n');
     let shown = if updated.len() > room + 1 && p.width.is_some() { room } else { updated.len() };
     let versions = |r: &Row| if let State::Updated { from, to } = &r.state { (from.clone(), to.clone()) } else { Default::default() };
-    let wide = updated[..shown].iter().map(|r| versions(r).0.chars().count()).max().unwrap_or(0).min(14);
+    let column = updated[..shown].iter().map(|r| wide(&versions(r).0)).max().unwrap_or(0).min(14);
     for r in &updated[..shown] {
         let (from, to) = versions(r);
-        let _ = writeln!(out, "  {}{} {}", name(r), p.dim(&format!("{:<wide$} →", cut(&from, 14))), cut(&to, 24));
+        let _ = writeln!(out, "  {}{} {}", name(r), p.dim(&format!("{} →", pad(&cut(&from, 14), column))), cut(&to, 24));
     }
     if shown < updated.len() {
-        out += &Flow::new("  ", 2, 2, p).say(&format!("and {} more", updated.len() - shown), |w| p.dim(w)).word("skills-update all", &p.command("skills-update all")).end();
+        out += &Flow::new("  ", 2, 2, p)
+            .say(&format!("and {} more", updated.len() - shown), |w| p.dim(w))
+            .word("skills-update all", &p.command("skills-update all"))
+            .end();
     }
     let mut agents: Vec<&str> = updated.iter().map(|r| if r.agent == "Shared" { "your agents" } else { r.agent.as_str() }).collect();
     agents.sort_unstable();
@@ -313,10 +357,14 @@ fn rest(same: &[&Row], skipped: &[&Row], left: &[&Row], a: &About) -> String {
         }
     }
     if !left.is_empty() {
-        out += &line(p).plain(&format!("{} not checked, because the run was stopped.", left.len())).word("skills-update", &p.command("skills-update")).end();
+        out += &line(p)
+            .plain(&format!("{} not checked, because the run was stopped.", left.len()))
+            .word("skills-update", &p.command("skills-update"))
+            .end();
     }
     if a.daily.is_none() && !a.named {
-        out += &("\n".to_string() + &line(p).word("skills-update daily", &p.command("skills-update daily")).say("runs this every day.", dim).end());
+        out += &("\n".to_string()
+            + &line(p).word("skills-update daily", &p.command("skills-update daily")).say("runs this every day.", dim).end());
     }
     out
 }
@@ -325,7 +373,11 @@ fn nothing_there(a: &About) -> String {
     let are = if a.agents.len() == 1 { "is" } else { "are" };
     let text = match a.agents.len() {
         0 => "No agent such as Claude Code or Codex was found on this computer.".to_string(),
-        n => format!("{} {are} installed. {} a plugin or a skill that came from somewhere else.", words(&a.agents), ["It does not have", "Neither has", "None of them has"][n.min(3) - 1]),
+        n => format!(
+            "{} {are} installed. {} a plugin or a skill that came from somewhere else.",
+            words(&a.agents),
+            ["It does not have", "Neither has", "None of them has"][n.min(3) - 1]
+        ),
     };
     a.paint.plate("No skills to update") + "\n" + &line(a.paint).plain(&text).end()
 }
@@ -354,7 +406,13 @@ pub fn show(r: &Row, a: &About) -> String {
     }
     for l in lines {
         let l = p.width.map_or_else(|| l.to_string(), |w| cut(l, w.saturating_sub(2)));
-        let shown = if l.starts_with('+') || l.starts_with("= ") { p.bold(l.strip_prefix("= ").unwrap_or(&l)) } else if l.starts_with('-') { l } else { p.dim(&l) };
+        let shown = if l.starts_with('+') || l.starts_with("= ") {
+            p.bold(l.strip_prefix("= ").unwrap_or(&l))
+        } else if l.starts_with('-') {
+            l
+        } else {
+            p.dim(&l)
+        };
         let _ = writeln!(out, "  {shown}");
     }
     if matches!(r.state, State::Failed(_)) {
@@ -368,9 +426,9 @@ pub fn all(rows: &[Row], a: &About) -> String {
     if rows.is_empty() {
         return nothing_there(a);
     }
-    let most = rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0);
-    let wide = if p.width.is_some() { most.min(40) } else { most };
-    let version = rows.iter().map(|r| r.version.chars().count()).max().unwrap_or(0).min(14);
+    let most = rows.iter().map(|r| wide(&r.name)).max().unwrap_or(0);
+    let column = if p.width.is_some() { most.min(40) } else { most };
+    let version = rows.iter().map(|r| wide(&r.version)).max().unwrap_or(0).min(14);
     let mut agents: Vec<&str> = rows.iter().map(|r| r.agent.as_str()).collect();
     agents.sort_unstable();
     agents.dedup();
@@ -378,8 +436,8 @@ pub fn all(rows: &[Row], a: &About) -> String {
     for agent in agents {
         let _ = writeln!(out, "{}", p.plate(if agent.is_empty() { "Unknown" } else { agent }));
         for r in rows.iter().filter(|r| r.agent == agent) {
-            let start = format!("  {:<wide$}  {:<version$}  ", cut(&r.name, wide), cut(&r.version, 14));
-            let room = p.width.map_or(usize::MAX, |w| w.saturating_sub(wide + version + 6));
+            let start = format!("  {}  {}  ", pad(&cut(&r.name, column), column), pad(&cut(&r.version, 14), version));
+            let room = p.width.map_or(usize::MAX, |w| w.saturating_sub(column + version + 6));
             let state = match &r.state {
                 State::Unchanged => String::new(),
                 State::Skipped(why) if room > 20 => p.dim(&cut(&format!("skipped  {why}"), room)),
@@ -401,8 +459,33 @@ pub fn trouble(p: Paint, text: &str) -> String {
     text.lines().map(|l| if l.is_empty() || l.starts_with(' ') { format!("{l}\n") } else { line(p).plain(l).end() }).collect()
 }
 
-pub fn cut_off(p: Paint) -> String {
-    p.plate("The last run was cut off") + "\n" + &Flow::new("  ", 2, 2, p).plain("What it left half done has been put back.").word("skills-update", &p.command("skills-update")).end()
+/// What became of the things an earlier run left behind.
+pub fn left(p: Paint, left: &Left) -> String {
+    let head = if left.cut_off {
+        "The last run was cut off"
+    } else if left.stuck.is_empty() {
+        "Everything is whole again"
+    } else {
+        "Something is not whole"
+    };
+    let line = |text: &str| Flow::new("  ", 2, 2, p).plain(text);
+    let mut out = p.plate(head) + "\n";
+    for s in &left.stuck {
+        out +=
+            &line(&format!("{} could not be put back: {}. Its copy is in {}.", s.name, s.why.trim_end_matches('.'), s.dir.display())).end();
+    }
+    if left.stuck.is_empty() {
+        out += &line("What it left half done has been put back.").word("skills-update", &p.command("skills-update")).end();
+    }
+    out
+}
+
+pub fn stuck_json(left: &Left) -> Value {
+    left.stuck.iter().map(|s| json!({"name": s.name, "why": s.why, "copy": s.dir})).collect()
+}
+
+pub fn nudge_stuck(p: Paint, name: &str) -> String {
+    line(p).plain(&format!("{name} could not be put back.")).word("skills-update last", &p.command("skills-update last")).end()
 }
 
 /// What `daily` says once it is on.
@@ -467,7 +550,8 @@ pub fn help(p: Paint) -> String {
 
 /// A command and what it does, side by side, or below each other in a narrow window.
 fn pair(p: Paint, command: &str, what: &str, column: usize) -> String {
-    let (between, at) = if p.width.is_some_and(|w| w < column + 20) { ("\n    ".to_string(), 4) } else { (" ".repeat(column - command.len()), column) };
+    let (between, at) =
+        if p.width.is_some_and(|w| w < column + 20) { ("\n    ".to_string(), 4) } else { (" ".repeat(column - command.len()), column) };
     Flow::new(&(p.command(command) + &between), at, at, p).say(what, |w| p.dim(w)).end()
 }
 
@@ -482,7 +566,17 @@ fn stamp(at: i64) -> Value {
     let tm = sys::local(at);
     let off = tm.tm_gmtoff / 60;
     let sign = if off < 0 { '-' } else { '+' };
-    json!(format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, off.abs() / 60, off.abs() % 60))
+    json!(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        off.abs() / 60,
+        off.abs() % 60
+    ))
 }
 
 /// The same answer for a program.
@@ -490,8 +584,13 @@ pub fn answer_json(rows: &[&Row], at: i64, a: &About) -> Value {
     let mut out = json!({"when": stamp(at), "updated": [], "failed": [], "skipped": [], "notChecked": [], "unchanged": 0});
     for r in rows {
         let (list, row) = match &r.state {
-            State::Updated { from, to } => ("updated", json!({"name": r.name, "agent": r.agent, "from": from, "to": to, "when": stamp(r.at)})),
-            State::Failed(why) => ("failed", json!({"name": r.name, "agent": r.agent, "why": why.text, "fix": why.fix, "needsYou": r.needs_you(), "days": r.days})),
+            State::Updated { from, to } => {
+                ("updated", json!({"name": r.name, "agent": r.agent, "from": from, "to": to, "when": stamp(r.at)}))
+            }
+            State::Failed(why) => (
+                "failed",
+                json!({"name": r.name, "agent": r.agent, "why": why.text, "fix": why.fix, "needsYou": r.needs_you(), "days": r.days}),
+            ),
             State::Skipped(why) => ("skipped", json!({"name": r.name, "agent": r.agent, "why": why})),
             State::NotTried => ("notChecked", json!(r.name)),
             State::Unchanged => {
@@ -501,8 +600,12 @@ pub fn answer_json(rows: &[&Row], at: i64, a: &About) -> Value {
         };
         out[list].as_array_mut().expect("made above").push(row);
     }
-    if a.cut_off {
-        out["cutOff"] = json!(true);
+    if let Some(left) = &a.left {
+        out["cutOff"] = json!(left.cut_off);
+        out["notPutBack"] = stuck_json(left);
+    }
+    if !a.unknown.is_empty() {
+        out["unknown"] = json!(a.unknown);
     }
     if let Some((days, cause)) = a.missed {
         out["dailyStopped"] = json!({"days": days, "why": cause});
@@ -514,7 +617,9 @@ pub fn row_json(r: &Row, whole: bool) -> Value {
     let mut out = json!({"name": r.name, "agent": r.agent, "version": r.version, "state": word(&r.state), "when": stamp(r.at)});
     match &r.state {
         State::Updated { from, to } => (out["from"], out["to"]) = (json!(from), json!(to)),
-        State::Failed(why) => (out["why"], out["fix"], out["needsYou"], out["days"]) = (json!(why.text), json!(why.fix), json!(r.needs_you()), json!(r.days)),
+        State::Failed(why) => {
+            (out["why"], out["fix"], out["needsYou"], out["days"]) = (json!(why.text), json!(why.fix), json!(r.needs_you()), json!(r.days))
+        }
         State::Skipped(why) => out["why"] = json!(why),
         _ => {}
     }

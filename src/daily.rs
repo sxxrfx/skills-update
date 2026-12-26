@@ -44,7 +44,9 @@ pub fn missed(daily: Option<&Daily>, full: i64, now: i64) -> Option<(i64, &'stat
 
 pub fn time(text: &str) -> Option<(u32, u32)> {
     let (h, m) = text.split_once(':')?;
-    let ok = |t: &str, most: u32| (1..=2).contains(&t.len()).then(|| t.parse().ok()).flatten().filter(|n| *n < most);
+    let ok = |t: &str, most: u32| {
+        (1..=2).contains(&t.len()).then(|| t.parse().ok()).flatten().filter(|_| t.bytes().all(|b| b.is_ascii_digit())).filter(|n| *n < most)
+    };
     (m.len() == 2).then_some(())?;
     Some((ok(h, 24)?, ok(m, 60)?))
 }
@@ -52,7 +54,7 @@ pub fn time(text: &str) -> Option<(u32, u32)> {
 /// The older job, when launchd still starts it. Two programs that update the same skills would get in each other's way.
 pub fn older(asker: &Asker, home: &Path) -> Option<String> {
     let file = plist(home, OLDER);
-    let on = file.exists() && asker.ask("launchctl", &["print", &target(OLDER)], home, None).good();
+    let on = file.exists() && asker.ask("launchctl", &["print", &target(OLDER)], home, &[]).good();
     on.then(|| format!("launchctl bootout {} && rm {}", target(OLDER), quoted(&file)))
 }
 
@@ -114,12 +116,12 @@ pub fn on(asker: &Asker, store: &Store, home: &Path, at: (u32, u32)) -> io::Resu
 }
 
 fn start(asker: &Asker, home: &Path, file: &Path) -> io::Result<()> {
-    asker.ask("launchctl", &["bootout", &target(LABEL)], home, None);
+    asker.ask("launchctl", &["bootout", &target(LABEL)], home, &[]);
     let mut last = String::new();
     // launchd takes a moment to let go of the old one, and says no until then.
     for _ in 0..25 {
-        let answer = asker.ask("launchctl", &["bootstrap", &domain(), &file.to_string_lossy()], home, None);
-        if answer.good() && asker.ask("launchctl", &["print", &target(LABEL)], home, None).good() {
+        let answer = asker.ask("launchctl", &["bootstrap", &domain(), &file.to_string_lossy()], home, &[]);
+        if answer.good() && asker.ask("launchctl", &["print", &target(LABEL)], home, &[]).good() {
             return Ok(());
         }
         last = match answer.end {
@@ -133,8 +135,8 @@ fn start(asker: &Asker, home: &Path, file: &Path) -> io::Result<()> {
 
 pub fn off(asker: &Asker, home: &Path) -> io::Result<()> {
     if has_launchd(asker) {
-        asker.ask("launchctl", &["bootout", &target(LABEL)], home, None);
-        if asker.ask("launchctl", &["print", &target(LABEL)], home, None).good() {
+        asker.ask("launchctl", &["bootout", &target(LABEL)], home, &[]);
+        if asker.ask("launchctl", &["print", &target(LABEL)], home, &[]).good() {
             return Err(io::Error::other("launchd still has it"));
         }
     }
@@ -143,7 +145,9 @@ pub fn off(asker: &Asker, home: &Path) -> io::Result<()> {
 
 /// Whether new terminals already show the one line.
 pub fn nudges(home: &Path) -> bool {
-    [".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".config/fish/config.fish"].iter().any(|f| fs::read_to_string(home.join(f)).is_ok_and(|t| t.contains("skills-update nudge")))
+    [".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".config/fish/config.fish"]
+        .iter()
+        .any(|f| fs::read_to_string(home.join(f)).is_ok_and(|t| t.contains("skills-update nudge")))
 }
 
 pub fn to_json(daily: Option<&Daily>, older: Option<&str>) -> Value {

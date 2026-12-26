@@ -50,20 +50,23 @@ pub fn update(asker: Asker, past: &Past, names: &[String], live: Option<Paint>) 
     }));
     let state = asker.state.clone();
     let c = Ctx { asker, board: Board::new(live), wanted: names.to_vec(), past: past.raw_rows(), had: past.tools.clone() };
-    let put_back = || {
-        for stuck in recover(&state) {
-            let id = c.board.add(Item::new("stuck", "", stuck.name, ""));
-            c.fail(id, Why::yours(format!("An earlier run was cut off, and it could not be put back: {}. Its copy is in {}.", stuck.why.trim_end_matches('.'), stuck.dir.display()), None));
-        }
-    };
-    put_back();
-    let whole = lanes(&c);
-    if !whole {
-        put_back();
+    let mut stuck = recover(&state);
+    if !lanes(&c) {
+        stuck = recover(&state);
     }
     let mut items = c.board.finish(sys::stopping());
+    // Whatever was said about these, they are not whole.
+    for s in stuck {
+        let failed = State::Failed(Why::yours(s.to_string(), None));
+        match items.iter_mut().find(|i| i.name == s.name && !matches!(i.state, State::Updated { .. })) {
+            Some(item) => item.state = failed,
+            None => items.push(Item { state: failed, ..Item::new("stuck", "", s.name, "") }),
+        }
+    }
     let fault = FAULT.lock().unwrap_or_else(PoisonError::into_inner);
-    for i in items.iter_mut().filter(|i| i.log.is_empty() && matches!(&i.state, State::Failed(why) if why.text == crate::board::NOT_REACHED)) {
+    for i in
+        items.iter_mut().filter(|i| i.log.is_empty() && matches!(&i.state, State::Failed(why) if why.text == crate::board::NOT_REACHED))
+    {
         i.log.clone_from(&fault);
     }
     items
@@ -99,7 +102,8 @@ fn lanes(c: &Ctx) -> bool {
                 if clones::holds(own, &inside) {
                     let _ = clones_done.recv();
                 }
-                lane("skills from gh", &|| packed::with_gh(c, folders)) & lane("skills from npx skills", &|| packed::with_skills(c, folders))
+                lane("skills from gh", &|| packed::with_gh(c, folders))
+                    & lane("skills from npx skills", &|| packed::with_skills(c, folders))
             }),
         ];
         all.into_iter().fold(whole, |so_far, t| t.join().unwrap_or(false) & so_far)

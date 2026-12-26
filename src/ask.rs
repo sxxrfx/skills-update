@@ -55,34 +55,45 @@ pub struct Asker {
 impl Asker {
     pub fn find(&self, tool: &str) -> Option<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
-        std::env::split_paths(&self.path).map(|d| d.join(tool)).find(|f| fs::metadata(f).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        std::env::split_paths(&self.path)
+            .map(|d| d.join(tool))
+            .find(|f| fs::metadata(f).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
     }
 
-    /// Runs `tool` and waits for it. With a job, the job knows which process may be writing.
-    pub fn ask(&self, tool: &str, args: &[&str], dir: &Path, job: Option<&Job>) -> Answer {
+    /// Runs `tool` and waits for it. Every job it may write in knows which process that is.
+    pub fn ask(&self, tool: &str, args: &[&str], dir: &Path, jobs: &[&Job]) -> Answer {
         let line = format!("{tool} {}", args.join(" "));
         let ended = |end| Answer { end, out: String::new(), err: String::new(), line: line.clone() };
         if sys::stopping() {
             return ended(End::Stopped);
         }
         let Some(program) = self.find(tool) else { return ended(End::Missing) };
-        match self.run(&program, args, dir, job) {
+        match self.run(&program, args, dir, jobs) {
             Ok((end, out, err)) => Answer { end, out, err, line },
             Err(e) => Answer { err: e.to_string(), ..ended(End::Stuck) },
         }
     }
 
-    fn run(&self, program: &Path, args: &[&str], dir: &Path, job: Option<&Job>) -> io::Result<(End, String, String)> {
+    fn run(&self, program: &Path, args: &[&str], dir: &Path, jobs: &[&Job]) -> io::Result<(End, String, String)> {
         // Files, not pipes: a helper that outlives the tool would keep a pipe open.
         let (mut out, mut err) = (self.scrap()?, self.scrap()?);
-        let note = job.map(|j| File::create(j.tool_note())).transpose()?;
+        let notes = jobs.iter().map(|j| File::create(j.tool_note())).collect::<io::Result<Vec<File>>>()?;
         let mut command = Command::new(program);
         command.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(err.try_clone()?);
-        command.env("PATH", &self.path).env("NO_COLOR", "1").env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GIT_OPTIONAL_LOCKS", "0");
+        command
+            .env("PATH", &self.path)
+            .env("NO_COLOR", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_OPTIONAL_LOCKS", "0");
         if std::env::var_os("GIT_CONFIG_COUNT").is_none() {
             // Git tidies up in the background, which would go on after git has ended.
             let calm = [("gc.auto", "0"), ("maintenance.auto", "false")];
-            command.env("GIT_CONFIG_COUNT", "2").envs(calm.iter().enumerate().flat_map(|(i, (k, v))| [(format!("GIT_CONFIG_KEY_{i}"), *k), (format!("GIT_CONFIG_VALUE_{i}"), *v)]));
+            command.env("GIT_CONFIG_COUNT", "2").envs(
+                calm.iter()
+                    .enumerate()
+                    .flat_map(|(i, (k, v))| [(format!("GIT_CONFIG_KEY_{i}"), *k), (format!("GIT_CONFIG_VALUE_{i}"), *v)]),
+            );
         }
         // SAFETY: only calls that are allowed between fork and exec: setsid, getpid, proc_pidinfo and write, with a
         // buffer on the stack.
@@ -90,12 +101,12 @@ impl Asker {
             command.pre_exec(move || {
                 // A session of its own: there is no terminal to ask for a password, and it can be ended as one group.
                 libc::setsid();
-                if let Some(note) = &note {
-                    let pid = libc::getpid();
-                    let mut text = [0_u8; 48];
-                    let mut rest = &mut text[..];
-                    write!(rest, "{pid} {}", sys::began(pid).unwrap_or(0))?;
-                    let len = 48 - rest.len();
+                let pid = libc::getpid();
+                let mut text = [0_u8; 48];
+                let mut rest = &mut text[..];
+                write!(rest, "{pid} {}", sys::began(pid).unwrap_or(0))?;
+                let len = 48 - rest.len();
+                for note in &notes {
                     if libc::write(note.as_raw_fd(), text.as_ptr().cast(), len) < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -104,7 +115,7 @@ impl Asker {
             })
         };
         let mut child = command.spawn()?;
-        sys::step(if job.is_some() { "writing" } else { "started" });
+        sys::step(if jobs.is_empty() { "started" } else { "writing" });
         let group = child.id().cast_signed();
         let (tell, told) = channel();
         let waiting = std::thread::spawn(move || tell.send(child.wait()));
@@ -116,7 +127,13 @@ impl Asker {
                 Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("lost sight of it")),
                 Err(RecvTimeoutError::Timeout) if given_up.is_some() => {}
                 Err(RecvTimeoutError::Timeout) => {
-                    given_up = if sys::stopping() { Some(End::Stopped) } else if began.elapsed() > self.limit { Some(End::TooLong) } else { None };
+                    given_up = if sys::stopping() {
+                        Some(End::Stopped)
+                    } else if began.elapsed() > self.limit {
+                        Some(End::TooLong)
+                    } else {
+                        None
+                    };
                     if given_up.is_some() {
                         sys::end_group(group);
                     }

@@ -6,6 +6,7 @@
 //! back. Every step can be done twice, because a kill can come right after it.
 use crate::sys;
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -58,20 +59,24 @@ struct Kept {
 pub struct Job {
     dir: PathBuf,
     kept: Vec<Kept>,
+    /// The parts that could not be put back.
+    behind: RefCell<Vec<usize>>,
 }
 
 const NOTE: &str = "note.json";
 const TOOL: &str = "tool";
+/// How a folder for a copy on another disk starts.
+const BESIDE: &str = ".skills-update-";
 
 impl Job {
     /// Notes what is copied where, makes the copies, and gives the folder its final name last. A job with that name is
     /// complete, and only then may a tool start.
     pub fn open(state: &Path, name: &str, parts: Vec<Part>) -> io::Result<Job> {
         if let Some(p) = parts.iter().find(|p| still_open(state, p)) {
-            return Err(io::Error::other(format!("an earlier run was cut off in {} and could not be put back", p.place.display())));
+            return Err(io::Error::other(format!("the version before it still has to be put back in {}", p.place.display())));
         }
-        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
-        let dir = state.join("open").join(safe);
+        let start: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
+        let dir = state.join("open").join(format!("{start}-{}", sys::number_of(name)));
         let new = dir.with_extension("new");
         clear(&new)?;
         fs::create_dir_all(&new)?;
@@ -81,13 +86,18 @@ impl Job {
             let there = fs::symlink_metadata(&part.place).ok();
             let mark = if there.is_some() { Some(sys::mark(&part.place)?) } else { None };
             let name = part.place.file_name().unwrap_or_default();
-            // Two folders can only trade places on one disk, so on another disk the copy lives beside the original.
-            let far = there.as_ref().is_some_and(|m| m.is_dir() && m.dev() != disk);
-            let copy = if far { part.place.with_file_name(format!(".{}.skills-update", name.to_string_lossy())) } else { dir.join(i.to_string()).join(name) };
+            // On another disk the copy lives beside the original, in a folder with nothing else in it.
+            let far = there.as_ref().is_some_and(|m| m.is_dir() && !sys::on_disk(m, disk));
+            let own = if far {
+                part.place.with_file_name(format!("{BESIDE}{}", sys::number_of(&format!("{i} {name:?}"))))
+            } else {
+                dir.join(i.to_string())
+            };
+            let copy = own.join(name);
             kept.push(Kept { copy, mark, ino: there.map_or(0, |m| m.ino()), part });
         }
         sys::step("note");
-        sys::write_whole(&new.join(NOTE), &Value::from(kept.iter().map(Kept::to_note).collect::<Vec<_>>()).to_string())?;
+        write_note(&new, kept.iter())?;
         for k in &kept {
             sys::step("copy");
             let to = k.copy.strip_prefix(&dir).map_or(k.copy.clone(), |short| new.join(short));
@@ -103,7 +113,7 @@ impl Job {
         sys::step("open");
         fs::rename(&new, &dir)?;
         sys::step("opened");
-        Ok(Job { dir, kept })
+        Ok(Job { dir, kept, behind: RefCell::default() })
     }
 
     /// Where the copy of a part is.
@@ -128,13 +138,13 @@ impl Job {
         if sys::mark(&k.copy).ok() == k.mark {
             return Ok(true);
         }
-        k.put_back()?;
+        self.put_back(i)?;
         Ok(false)
     }
 
     /// Makes a part what it was before the tool ran.
     pub fn put_back(&self, i: usize) -> io::Result<()> {
-        self.kept[i].put_back()
+        self.kept[i].put_back().inspect_err(|_| self.behind.borrow_mut().push(i))
     }
 
     /// Whether the disk still has exactly what was there before.
@@ -142,14 +152,29 @@ impl Job {
         self.kept[i].in_place()
     }
 
-    /// Forgets the copies. The folder loses its name first, so a kill while deleting never looks like an open job.
-    /// False when it is still open.
+    /// Forgets the copies, but not of what could not be put back: those stay for the next look. False when it is still
+    /// open for anything else.
     pub fn close(self) -> bool {
-        close(&self.dir).is_ok() || !self.dir.exists()
+        let behind = self.behind.take();
+        if behind.is_empty() {
+            close(&self.dir).is_ok() || !self.dir.exists()
+        } else {
+            write_note(&self.dir, behind.iter().map(|i| &self.kept[*i])).is_ok()
+        }
     }
 }
 
+fn write_note<'a>(dir: &Path, all: impl Iterator<Item = &'a Kept>) -> io::Result<()> {
+    sys::write_whole(&dir.join(NOTE), &Value::from(all.map(Kept::to_note).collect::<Vec<_>>()).to_string())
+}
+
 impl Kept {
+    /// What a person calls it.
+    fn name(&self) -> String {
+        let last = self.part.place.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.part.keys.last().map_or(last, |k| k.split('@').next().unwrap_or(k).to_string())
+    }
+
     fn to_note(&self) -> Value {
         json!({"kind": format!("{:?}", self.part.kind), "place": self.part.place, "keys": self.part.keys, "copy": self.copy, "mark": self.mark, "ino": self.ino})
     }
@@ -158,7 +183,12 @@ impl Kept {
         let kind = [Kind::Folder, Kind::Staged, Kind::File, Kind::Entry].into_iter().find(|k| note["kind"] == format!("{k:?}"))?;
         let keys = note["keys"].as_array()?.iter().filter_map(|k| k.as_str().map(str::to_string)).collect();
         let part = Part { kind, place: note["place"].as_str()?.into(), keys };
-        Some(Kept { part, copy: note["copy"].as_str()?.into(), mark: note["mark"].as_str().map(str::to_string), ino: note["ino"].as_u64()? })
+        Some(Kept {
+            part,
+            copy: note["copy"].as_str()?.into(),
+            mark: note["mark"].as_str().map(str::to_string),
+            ino: note["ino"].as_u64()?,
+        })
     }
 
     fn in_place(&self) -> bool {
@@ -237,22 +267,39 @@ fn read_note(dir: &Path) -> io::Result<Vec<Kept>> {
     all.ok_or_else(|| io::Error::other("its note cannot be read"))
 }
 
+/// The folders of jobs, without the notes the Finder leaves there. One with an ending is not open.
+fn jobs(state: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(state.join("open")).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.is_dir())
+}
+
+/// Whether anything was left behind by an earlier run.
+pub fn any_open(state: &Path) -> bool {
+    jobs(state).next().is_some()
+}
+
+/// Whether a copy of this folder has to live beside it.
+pub fn is_far(state: &Path, place: &Path) -> bool {
+    fs::metadata(state).and_then(|s| Ok(!sys::on_disk(&fs::metadata(place)?, s.dev()))).unwrap_or(false)
+}
+
 /// Whether another job may still have to put this back. Two entries of one file do not get in each other's way.
 fn still_open(state: &Path, part: &Part) -> bool {
-    let jobs = fs::read_dir(state.join("open")).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.extension().is_none());
-    jobs.flat_map(|d| read_note(&d).unwrap_or_default()).any(|k| k.part.place == part.place && (k.part.kind != Kind::Entry || k.part.keys == part.keys))
+    let open = jobs(state).filter(|d| d.extension().is_none());
+    open.flat_map(|d| read_note(&d).unwrap_or_default())
+        .any(|k| k.part.place == part.place && (k.part.kind != Kind::Entry || k.part.keys == part.keys))
 }
 
 /// Deletes a job that is not open, and any copy it had to keep on another disk.
 fn clear(dir: &Path) -> io::Result<()> {
     for k in read_note(dir).unwrap_or_default() {
-        if k.copy.file_name() != k.part.place.file_name() {
-            sys::remove(&k.copy)?;
+        if let Some(own) = k.copy.parent().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(BESIDE))) {
+            sys::remove(own)?;
         }
     }
     sys::remove(dir)
 }
 
+/// The folder loses its name first, so a kill while deleting never looks like an open job.
 fn close(dir: &Path) -> io::Result<()> {
     let old = dir.with_extension("old");
     clear(&old)?;
@@ -262,28 +309,45 @@ fn close(dir: &Path) -> io::Result<()> {
     clear(&old)
 }
 
-/// Something a killed run left behind that could not be put back. Its copies are kept.
+/// Something that could not be put back. Its copy is kept.
+#[derive(Clone, Debug)]
 pub struct Stuck {
     pub name: String,
     pub dir: PathBuf,
     pub why: String,
 }
 
-/// Finishes what a killed run left behind.
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "The version before it could not be put back: {}. Its copy is in {}.", self.why.trim_end_matches('.'), self.dir.display())
+    }
+}
+
+/// Finishes what an earlier run left behind.
 pub fn recover(state: &Path) -> Vec<Stuck> {
-    let mut stuck = Vec::new();
-    for job in fs::read_dir(state.join("open")).into_iter().flatten().flatten() {
-        let (dir, name) = (job.path(), job.file_name().to_string_lossy().into_owned());
-        let result = if name.ends_with(".new") || name.ends_with(".old") {
-            clear(&dir)
-        } else {
-            sys::step("recover");
-            end_leftover(&dir).and_then(|()| read_note(&dir)).and_then(|all| all.iter().try_for_each(Kept::put_back)).and_then(|()| close(&dir))
+    let (open, closed): (Vec<PathBuf>, Vec<PathBuf>) = jobs(state).partition(|d| d.extension().is_none());
+    // These are only in the way of a new job of the same name, and that one says so.
+    closed.iter().for_each(|d| drop(clear(d)));
+    let mut stuck: Vec<Stuck> = Vec::new();
+    for dir in open {
+        sys::step("recover");
+        let here = |name: String, e: &io::Error| Stuck { name, dir: dir.clone(), why: e.to_string() };
+        let all = match end_leftover(&dir).and_then(|()| read_note(&dir)) {
+            Ok(all) => all,
+            Err(e) => {
+                let names = read_note(&dir).unwrap_or_default();
+                stuck.push(here(names.first().map_or_else(|| "A skill".into(), Kept::name), &e));
+                continue;
+            }
         };
-        if let Err(e) = result {
-            stuck.push(Stuck { name, dir, why: e.to_string() });
+        let behind: Vec<(Kept, io::Error)> = all.into_iter().filter_map(|k| k.put_back().err().map(|e| (k, e))).collect();
+        let put_away = if behind.is_empty() { close(&dir) } else { write_note(&dir, behind.iter().map(|(k, _)| k)) };
+        stuck.extend(behind.iter().map(|(k, e)| here(k.name(), e)));
+        if let (Err(e), true) = (put_away, behind.is_empty()) {
+            stuck.push(here("A skill".into(), &e));
         }
     }
+    stuck.dedup_by(|a, b| a.name == b.name && a.dir == b.dir);
     stuck
 }
 

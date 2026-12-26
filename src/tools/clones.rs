@@ -1,7 +1,7 @@
 //! Skill folders that are git clones. The new version is fetched into a copy, and the finished copy takes the place of
 //! the folder in one move, so there is no moment with half a skill.
 use super::{Ctx, FOLDERS, beside, diff, real, short};
-use crate::ask::Answer;
+use crate::ask::{Answer, End};
 use crate::board::{EDITED, Item, State};
 use crate::keep::{Job, staged};
 use crate::why::{Why, why};
@@ -40,7 +40,7 @@ pub fn update(c: &Ctx, all: &[Clone]) {
 }
 
 fn git(c: &Ctx, clone: &Clone, args: &[&str]) -> Answer {
-    c.asker.ask("git", &[&["-C", &clone.dir.to_string_lossy()], args].concat(), c.home(), None)
+    c.asker.ask("git", &[&["-C", &clone.dir.to_string_lossy()], args].concat(), c.home(), &[])
 }
 
 /// Changes that are the person's own. The Finder's notes are not.
@@ -82,13 +82,15 @@ fn one(c: &Ctx, clone: &Clone) {
     let Some(newest) = newest.out.split_whitespace().next() else {
         return c.fail(id, Why::yours(format!("Its source no longer has the branch {}.", name.trim_start_matches("refs/heads/")), None));
     };
-    if newest == before || (!said("# branch.ab ").starts_with("+0") && git(c, clone, &["merge-base", "--is-ancestor", newest, "HEAD"]).good()) {
+    // Also when the author took back what is already here.
+    if newest == before || git(c, clone, &["merge-base", "--is-ancestor", newest, "HEAD"]).good() {
         return c.board.set(id, State::Unchanged);
     }
-    pull(c, clone, &before);
+    pull(c, clone, &before, said("# branch.ab ").starts_with("+0 "));
 }
 
-fn pull(c: &Ctx, clone: &Clone, before: &str) {
+/// `theirs` when nobody here has made a commit, so that a source with a new history can simply be followed.
+fn pull(c: &Ctx, clone: &Clone, before: &str, theirs: bool) {
     let id = clone.on_board;
     let job = match Job::open(&c.asker.state, &format!("clone-{}-{id}", c.board.get(id).name), vec![staged(&clone.dir)]) {
         Ok(job) => job,
@@ -98,7 +100,7 @@ fn pull(c: &Ctx, clone: &Clone, before: &str) {
     // in the copy.
     let _ = crate::sys::remove(&job.copy(0).join(".git/index.lock"));
     let copy = job.copy(0).to_string_lossy().into_owned();
-    let git = |args: &[&str]| c.asker.ask("git", &[&["-C", copy.as_str()], args].concat(), c.home(), Some(&job));
+    let git = |args: &[&str]| c.asker.ask("git", &[&["-C", copy.as_str()], args].concat(), c.home(), &[&job]);
     // A clone can be told that its files are somewhere else. Then the copy would write in the original.
     let top = git(&["rev-parse", "--show-toplevel"]);
     if !top.good() || real(top.out.trim().as_ref()) != real(job.copy(0)) {
@@ -110,7 +112,10 @@ fn pull(c: &Ctx, clone: &Clone, before: &str) {
         c.board.set(id, State::Skipped(EDITED.into()));
         return c.close(job, &[id]);
     }
-    let pulled = git(&["pull", "--ff-only", "--quiet"]);
+    let mut pulled = git(&["pull", "--ff-only", "--quiet"]);
+    if theirs && !pulled.good() && git(&["merge-base", "--is-ancestor", "HEAD", "@{upstream}"]).end == End::Exit(1) {
+        pulled = git(&["reset", "--hard", "--quiet", "@{upstream}"]);
+    }
     c.log(id, &pulled);
     let (after, status) = (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"]));
     let after = after.out.trim();

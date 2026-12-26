@@ -45,7 +45,8 @@ fn finish(mut command: Command) -> Said {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let base = std::env::temp_dir().join(format!("skills-update-said-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     let (out, err) = (base.with_extension("out"), base.with_extension("err"));
-    let mut child = command.stdin(Stdio::null()).stdout(fs::File::create(&out).unwrap()).stderr(fs::File::create(&err).unwrap()).spawn().unwrap();
+    let mut child =
+        command.stdin(Stdio::null()).stdout(fs::File::create(&out).unwrap()).stderr(fs::File::create(&err).unwrap()).spawn().unwrap();
     let began = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -94,7 +95,14 @@ impl World {
 
     fn make_one_of_each() -> World {
         let w = World::new("empty");
-        for (kind, name) in [("claude", "data/sql-coach"), ("codex", "shell-safety"), ("gemini", "map-maker"), ("clone", ".codex/skills/tidy-tests"), ("gh", ".claude/skills/colour-check"), ("skills", "type-hints")] {
+        for (kind, name) in [
+            ("claude", "data/sql-coach"),
+            ("codex", "shell-safety"),
+            ("gemini", "map-maker"),
+            ("clone", ".codex/skills/tidy-tests"),
+            ("gh", ".claude/skills/colour-check"),
+            ("skills", "type-hints"),
+        ] {
             w.add(kind, name, "1.0.0", "2.0.0");
         }
         w
@@ -131,6 +139,21 @@ impl World {
         self.dir.join("home").join(path)
     }
 
+    /// Runs git in a folder of this world, for changes at the source.
+    #[track_caller]
+    pub fn git(&self, dir: &str, args: &[&str]) {
+        let who = ["AUTHOR", "COMMITTER"].map(|w| [(format!("GIT_{w}_NAME"), "t"), (format!("GIT_{w}_EMAIL"), "t@example.com")]);
+        let done = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(self.dir.join(dir))
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .envs(who.into_iter().flatten())
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{args:?} {}", String::from_utf8_lossy(&done.stderr));
+    }
+
     pub fn state(&self) -> PathBuf {
         self.home(".local/state/skills-update")
     }
@@ -146,7 +169,10 @@ impl World {
     pub fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_skills-update"));
         c.args(args).current_dir(&self.dir).env_clear().env("HOME", self.dir.join("home")).env("STAND_IN", self.dir.join("world"));
-        c.env("SKILLS_UPDATE_PATH", self.dir.join("bin")).env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_GLOBAL", "/dev/null").env("TMPDIR", std::env::temp_dir());
+        c.env("SKILLS_UPDATE_PATH", self.dir.join("bin"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("TMPDIR", std::env::temp_dir());
         c
     }
 

@@ -13,6 +13,7 @@ use std::sync::mpsc::channel;
 
 pub const KIND: &str = "claude";
 const AGENT: &str = "Claude Code";
+const BUILT_IN: &str = "@builtin";
 
 struct Plugin {
     id: String,
@@ -34,18 +35,31 @@ pub fn update(c: &Ctx) {
     let plugins = root.join("plugins");
     let places = Places { record: plugins.join("installed_plugins.json"), plugins };
     if c.asker.find("claude").is_none() {
-        for id in read_json(&places.record)["plugins"].as_object().into_iter().flat_map(|p| p.keys()) {
-            let name = id.split('@').next().unwrap_or(id);
+        let ids = recorded(&places.record);
+        for id in &ids {
+            let name = name_of(id, ids.iter().map(String::as_str));
             if let Some(i) = c.add(Item::new(KIND, AGENT, name, "")) {
                 c.board.set(i, c.without("claude"));
             }
         }
         return;
     }
-    let list = c.asker.ask("claude", &["plugin", "list", "--json"], c.home(), None);
-    let Some(Value::Array(all)) = json_in(&list.out) else {
-        return c.no_list(KIND, AGENT, "Claude Code plugins", &list);
-    };
+    let list = c.asker.ask("claude", &["plugin", "list", "--json"], c.home(), &[]);
+    let all = json_in(&list.out).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    let ids: Vec<&str> = all.iter().filter_map(|p| p["id"].as_str()).filter(|id| !id.ends_with(BUILT_IN)).collect();
+    // With an empty list, Claude either has no plugins or could not read which ones.
+    if ids.is_empty() && (!list.good() || json_in(&list.out).is_none()) {
+        return c.no_list(KIND, "Claude Code plugins", false, &why(&list, None), Some(&list));
+    }
+    if ids.is_empty() && places.record.exists() && (read_json(&places.record).is_null() || !recorded(&places.record).is_empty()) {
+        return c.no_list(
+            KIND,
+            "Claude Code plugins",
+            false,
+            &Why::yours("Claude Code cannot read its own list of plugins.", None),
+            Some(&list),
+        );
+    }
     let mut by_market: BTreeMap<String, Vec<Plugin>> = BTreeMap::new();
     for p in &all {
         if let Some((market, plugin)) = find(c, p, &all) {
@@ -58,7 +72,7 @@ pub fn update(c: &Ctx) {
         s.spawn(|| {
             let tell = tell;
             super::beside(&markets, 6, |m| {
-                let answer = c.asker.ask("claude", &["plugin", "marketplace", "update", m, "--json"], c.home(), None);
+                let answer = c.asker.ask("claude", &["plugin", "marketplace", "update", m, "--json"], c.home(), &[]);
                 let _ = tell.send(((*m).clone(), answer));
             });
         });
@@ -78,19 +92,32 @@ pub fn update(c: &Ctx) {
     });
 }
 
+/// The ids in Claude's own list on the disk.
+fn recorded(record: &Path) -> Vec<String> {
+    read_json(record)["plugins"].as_object().into_iter().flat_map(|p| p.keys().cloned()).collect()
+}
+
+/// The short name of a plugin, or all of its id when another marketplace has one with the same name.
+fn name_of<'a>(id: &str, all: impl Iterator<Item = &'a str>) -> String {
+    let short = |id: &str| id.rsplit_once('@').map_or(id, |(name, _)| name).to_string();
+    let mut others = all.filter(|o| *o != id && !o.ends_with(BUILT_IN));
+    if others.any(|o| short(o) == short(id)) { id.to_string() } else { short(id) }
+}
+
 /// A plugin that can be updated, on the board. Plugins that are part of Claude Code itself are not skills to update.
 fn find(c: &Ctx, p: &Value, all: &[Value]) -> Option<(String, Plugin)> {
     let id = p["id"].as_str()?;
-    let (short, market) = id.rsplit_once('@').unwrap_or((id, ""));
-    if market == "builtin" {
+    if id.ends_with(BUILT_IN) {
         return None;
     }
+    let market = id.rsplit_once('@').map_or("", |(_, market)| market);
+    let short = name_of(id, all.iter().filter_map(|o| o["id"].as_str()));
     let scope = p["scope"].as_str().unwrap_or("user");
     let project = p["projectPath"].as_str().map(PathBuf::from);
     let twice = all.iter().filter(|o| o["id"] == p["id"]).count() > 1;
     let name = match &project {
         Some(dir) if twice => format!("{short}:{}", dir.file_name().unwrap_or_default().to_string_lossy()),
-        _ => short.to_string(),
+        _ => short,
     };
     let version = p["version"].as_str().unwrap_or_default();
     let on_board = c.add(Item::new(KIND, AGENT, name, version))?;
@@ -105,7 +132,17 @@ fn find(c: &Ctx, p: &Value, all: &[Value]) -> Option<(String, Plugin)> {
         _ => {}
     }
     let folder = PathBuf::from(p["installPath"].as_str().unwrap_or_default());
-    Some((market.to_string(), Plugin { id: id.into(), scope: scope.into(), version: version.into(), dir: project.unwrap_or_else(|| c.home().to_path_buf()), folder, on_board }))
+    Some((
+        market.to_string(),
+        Plugin {
+            id: id.into(),
+            scope: scope.into(),
+            version: version.into(),
+            dir: project.unwrap_or_else(|| c.home().to_path_buf()),
+            folder,
+            on_board,
+        },
+    ))
 }
 
 fn one(c: &Ctx, places: &Places, market: &str, p: &Plugin) {
@@ -120,18 +157,26 @@ fn one(c: &Ctx, places: &Places, market: &str, p: &Plugin) {
     };
     // Claude has said this version is the newest one of this exact marketplace, and neither has changed since.
     let proof = |version: &str| source.as_ref().and(commit.as_ref()).map(|c| format!("{c} {version}")).unwrap_or_default();
-    if !proof("").is_empty() && proof(&p.version) == c.memo(KIND, &c.board.get(id).name, AGENT) && folder_of(&row).is_dir() && damaged(&row, false).is_empty() {
+    if !proof("").is_empty()
+        && proof(&p.version) == c.memo(KIND, &c.board.get(id).name, AGENT)
+        && folder_of(&row).is_dir()
+        && damaged(&row, false).is_empty()
+    {
         c.board.change(id, |i| i.memo = proof(&p.version));
         return c.board.set(id, State::Unchanged);
     }
     let Some(versions) = p.folder.parent().filter(|d| d.starts_with(&places.plugins)) else {
         return c.fail(id, Why::yours("Claude Code keeps it in a place this program does not know.", None));
     };
-    let job = match Job::open(&c.asker.state, &format!("claude-{}-{}", p.id, p.scope), vec![folder(versions), entry(&record, &["plugins", &p.id])]) {
+    let job = match Job::open(
+        &c.asker.state,
+        &format!("claude-{}-{}", p.id, p.scope),
+        vec![folder(versions), entry(&record, &["plugins", &p.id])],
+    ) {
         Ok(job) => job,
         Err(e) => return c.no_copy(id, &e),
     };
-    let answer = c.asker.ask("claude", &["plugin", "update", &p.id, "--scope", &p.scope, "--json"], &p.dir, Some(&job));
+    let answer = c.asker.ask("claude", &["plugin", "update", &p.id, "--scope", &p.scope, "--json"], &p.dir, &[&job]);
     c.log(id, &answer);
     let said = json_in(&answer.out).unwrap_or(Value::Null);
     let row = installed(&record, p);
@@ -170,7 +215,10 @@ fn folder_of(row: &Value) -> PathBuf {
 fn installed(record: &Path, p: &Plugin) -> Value {
     let all = read_json(record);
     let rows = at(&all, &["plugins", &p.id]).and_then(Value::as_array);
-    let row = rows.into_iter().flatten().find(|r| r["scope"] == p.scope.as_str() && r["projectPath"].as_str().is_none_or(|d| Path::new(d) == p.dir));
+    let row = rows
+        .into_iter()
+        .flatten()
+        .find(|r| r["scope"] == p.scope.as_str() && r["projectPath"].as_str().is_none_or(|d| Path::new(d) == p.dir));
     row.cloned().unwrap_or_default()
 }
 
@@ -185,10 +233,12 @@ fn source_of(market: &Path, p: &Plugin) -> Option<PathBuf> {
 /// Files of the source that are missing in the installed plugin, or were cut off while they were written.
 fn lacks(source: &Path, installed: &Path) -> Vec<PathBuf> {
     let cut = |from: &Path, to: &Path| {
-        let (Ok(whole), Ok(there)) = (fs::read(from), fs::read(to)) else { return !to.exists() };
+        // A link that leads nowhere is whole when it is there.
+        let (Ok(whole), Ok(there)) = (fs::read(from), fs::read(to)) else { return fs::symlink_metadata(to).is_err() };
         there.len() < whole.len() && whole.starts_with(&there)
     };
-    let all = crate::sys::files(source).unwrap_or_default().into_iter().map(|(f, _)| f.strip_prefix(source).map(Path::to_path_buf).unwrap_or(f));
+    let all =
+        crate::sys::files(source).unwrap_or_default().into_iter().map(|(f, _)| f.strip_prefix(source).map(Path::to_path_buf).unwrap_or(f));
     all.filter(|f| !f.starts_with(".git") && cut(&source.join(f), &installed.join(f))).collect()
 }
 

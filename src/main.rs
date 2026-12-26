@@ -13,7 +13,7 @@ mod why;
 
 use answer::{About, Paint};
 use serde_json::json;
-use state::{Past, Row, Run, Store};
+use state::{Left, Past, Row, Run, Store};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -53,8 +53,11 @@ fn main() -> ExitCode {
             return ExitCode::from(FAILED);
         }
     };
-    let cut_off = verb != "--daily" && store.cut_off();
-    let app = App { past: store.load(), daily: daily::read(&home), now: sys::now(), cut_off, home, store, json, paint: paint() };
+    let left = if verb == "--daily" { None } else { store.look() };
+    let app = App { past: store.load(), daily: daily::read(&home), now: sys::now(), left, home, store, json, paint: paint() };
+    if verb == "--daily" {
+        app.past.use_settings();
+    }
     ExitCode::from(match (names, args.as_slice()) {
         (Some(names), []) => app.update(&names, false),
         (Some(names), ["show"]) if names.len() == 1 => app.show(&names[0]),
@@ -95,7 +98,7 @@ struct App {
     past: Past,
     daily: Option<daily::Daily>,
     now: i64,
-    cut_off: bool,
+    left: Option<Left>,
     json: bool,
     paint: Paint,
 }
@@ -103,7 +106,17 @@ struct App {
 impl App {
     fn about(&self) -> About {
         let missed = daily::missed(self.daily.as_ref(), self.past.full, self.now);
-        About { paint: self.paint, now: self.now, daily: self.daily.as_ref().map(|d| d.at), named: false, fresh: false, missed, cut_off: false, agents: vec![] }
+        About {
+            paint: self.paint,
+            now: self.now,
+            daily: self.daily.as_ref().map(|d| d.at),
+            named: false,
+            fresh: false,
+            missed,
+            left: None,
+            unknown: vec![],
+            agents: vec![],
+        }
     }
 
     fn wrong(&self, text: &str) -> u8 {
@@ -119,7 +132,8 @@ impl App {
         let (needy, others): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|r| r.needs_you());
         let rows = &[needy, others].concat()[..];
         say(&if self.json { pretty(&answer::answer_json(rows, past.when, about)) } else { answer::answer(rows, about) });
-        if rows.iter().any(|r| matches!(r.state, board::State::Failed(_))) { FAILED } else { FINE }
+        let stuck = about.left.as_ref().is_some_and(|l| !l.stuck.is_empty());
+        if stuck || rows.iter().any(|r| matches!(r.state, board::State::Failed(_))) { FAILED } else { FINE }
     }
 
     /// The agents on this computer, for when none of them has a skill.
@@ -129,14 +143,10 @@ impl App {
     }
 
     fn last(&self) -> u8 {
-        let about = About { cut_off: self.cut_off, agents: self.agents(), ..self.about() };
-        if self.past.when == 0 {
-            if self.json {
-                say(&pretty(&json!({"when": null})));
-            } else {
-                say(&if about.cut_off { answer::cut_off(self.paint) } else { "It has not run yet. skills-update\n".into() });
-            }
-            return FINE;
+        let about = About { left: self.left.clone(), agents: self.agents(), ..self.about() };
+        if self.past.when == 0 && !self.json {
+            say(&about.left.as_ref().map_or_else(|| "It has not run yet. skills-update\n".into(), |left| answer::left(self.paint, left)));
+            return u8::from(about.left.is_some_and(|l| !l.stuck.is_empty()));
         }
         let code = self.answer(&self.past, &self.past.rows.iter().collect::<Vec<_>>(), &about);
         if self.paint.width.is_some() && !self.json {
@@ -158,21 +168,29 @@ impl App {
 
     fn all(&self) -> u8 {
         let about = About { agents: self.agents(), ..self.about() };
-        say(&if self.json { pretty(&self.past.rows.iter().map(|r| answer::row_json(r, false)).collect()) } else { answer::all(&self.past.rows, &about) });
+        say(&if self.json {
+            pretty(&self.past.rows.iter().map(|r| answer::row_json(r, false)).collect())
+        } else {
+            answer::all(&self.past.rows, &about)
+        });
         FINE
     }
 
-    /// The skills a person means: the exact name, or the only one that starts like it.
+    /// The skills a person means: the exact name, also without the marketplace, or the only one that starts like it.
     fn meant(&self, name: &str) -> Vec<&Row> {
-        let exact: Vec<&Row> = self.past.rows.iter().filter(|r| r.name == name).collect();
+        let exact: Vec<&Row> = self.past.rows.iter().filter(|r| r.name == name || r.name.split(['@', ':']).next() == Some(name)).collect();
         let near: Vec<&Row> = self.past.rows.iter().filter(|r| r.name.starts_with(name)).collect();
         if !exact.is_empty() || near.iter().any(|r| r.name != near[0].name) { exact } else { near }
     }
 
     fn unknown(&self, name: &str) -> u8 {
         let known = self.past.rows.iter().map(|r| r.name.as_str()).chain(VERBS);
-        let near = known.map(|k| (steps_between(name, k), k)).min().filter(|(far, _)| *far <= 2 && far * 2 <= name.chars().count());
-        self.wrong(&near.map_or_else(|| format!("No skill is called {name}. skills-update all lists them."), |(_, k)| format!("No skill is called {name}. Did you mean skills-update {k}?")))
+        let near =
+            known.map(|k| (steps_between(name, k), k)).min().filter(|(far, _)| (1..=2).contains(far) && far * 2 <= name.chars().count());
+        self.wrong(&near.map_or_else(
+            || format!("No skill is called {name}. skills-update all lists them."),
+            |(_, k)| format!("No skill is called {name}. Did you mean skills-update {k}?"),
+        ))
     }
 
     fn show(&self, name: &str) -> u8 {
@@ -181,7 +199,11 @@ impl App {
             return self.unknown(name);
         }
         let about = self.about();
-        say(&if self.json { pretty(&rows.iter().map(|r| answer::row_json(r, true)).collect()) } else { rows.iter().map(|r| answer::show(r, &about)).collect::<Vec<_>>().join("\n") });
+        say(&if self.json {
+            pretty(&rows.iter().map(|r| answer::row_json(r, true)).collect())
+        } else {
+            rows.iter().map(|r| answer::show(r, &about)).collect::<Vec<_>>().join("\n")
+        });
         FINE
     }
 
@@ -189,7 +211,11 @@ impl App {
         let about = self.about();
         if self.json {
             let needy: Vec<_> = self.past.rows.iter().filter(|r| r.needs_you()).map(|r| answer::row_json(r, false)).collect();
-            say(&pretty(&json!({"needsYou": needy, "dailyStopped": about.missed.map(|(days, why)| json!({"days": days, "why": why}))})));
+            say(&pretty(
+                &json!({"needsYou": needy, "notPutBack": self.left.as_ref().map_or(json!([]), answer::stuck_json), "dailyStopped": about.missed.map(|(days, why)| json!({"days": days, "why": why}))}),
+            ));
+        } else if let Some(one) = self.left.as_ref().and_then(|l| l.stuck.first()) {
+            say(&answer::nudge_stuck(self.paint, &one.name));
         } else {
             say(&answer::nudge(&self.past, &about));
         }
@@ -202,7 +228,11 @@ impl App {
             if let Err(e) = daily::off(&asker, &self.home) {
                 return self.trouble(&format!("The daily run could not be switched off: {e}."));
             }
-            say(&if self.json { pretty(&daily::to_json(None, daily::older(&asker, &self.home).as_deref())) } else { "Off. It runs only when you ask.\n".into() });
+            say(&if self.json {
+                pretty(&daily::to_json(None, daily::older(&asker, &self.home).as_deref()))
+            } else {
+                "Off. It runs only when you ask.\n".into()
+            });
             return FINE;
         }
         let at = match what {
@@ -231,7 +261,9 @@ impl App {
         }
         // The daily run has no terminal to learn from where the tools are, so it is written down now.
         if change && let Ok(Some(_lock)) = self.store.lock() {
-            let _ = self.store.save(&Past { path: std::env::var("PATH").unwrap_or_default(), ..self.store.load() });
+            let mut past = self.store.load();
+            past.learn();
+            let _ = self.store.save(&past);
         }
         let daily = daily::read(&self.home);
         if self.json {
@@ -252,7 +284,13 @@ impl App {
 
     fn update(mut self, names: &[String], daily: bool) -> u8 {
         sys::listen_for_stop();
-        let names: Vec<String> = names.iter().map(|n| self.meant(n).first().map_or(n.clone(), |r| r.name.clone())).collect();
+        let names: Vec<String> = names
+            .iter()
+            .flat_map(|n| {
+                let known: Vec<String> = self.meant(n).iter().map(|r| r.name.clone()).collect();
+                if known.is_empty() { vec![n.clone()] } else { known }
+            })
+            .collect();
         let before = self.past.count;
         let mut waited = false;
         let _lock = loop {
@@ -268,9 +306,11 @@ impl App {
             }
         };
         self.past = self.store.load();
+        let mut unknown = Vec::new();
         if !(waited && names.is_empty() && self.past.count > before) {
-            if let Some(code) = self.run(&names, daily) {
-                return code;
+            match self.run(&names, daily) {
+                Ok(names) => unknown = names,
+                Err(code) => return code,
             }
         } else if !daily {
             self.past.rows.iter_mut().for_each(|r| r.seen = true);
@@ -279,26 +319,47 @@ impl App {
         if daily {
             return u8::from(self.past.rows.iter().any(|r| matches!(r.state, board::State::Failed(_))));
         }
-        let mine: Vec<&Row> = self.past.rows.iter().filter(|r| names.is_empty() || names.contains(&r.name)).collect();
-        let about = About { named: !names.is_empty(), fresh: true, now: self.past.when, agents: if mine.is_empty() { self.agents() } else { vec![] }, ..self.about() };
-        self.answer(&self.past, &mine, &about)
+        // What has no agent is not a skill, but something this run could not do.
+        let mine: Vec<&Row> = self
+            .past
+            .rows
+            .iter()
+            .filter(|r| names.is_empty() || names.contains(&r.name) || (r.agent.is_empty() && r.at == self.past.when))
+            .collect();
+        if let (Some(first), true) = (unknown.first(), mine.is_empty()) {
+            return self.unknown(first);
+        }
+        let about = About {
+            named: !names.is_empty(),
+            unknown: unknown.clone(),
+            fresh: true,
+            now: self.past.when,
+            agents: if mine.is_empty() { self.agents() } else { vec![] },
+            ..self.about()
+        };
+        let code = self.answer(&self.past, &mine, &about);
+        for name in &unknown {
+            eprint!("{}", answer::trouble(self.paint, &format!("No skill is called {name}.")));
+        }
+        if unknown.is_empty() { code } else { WRONG }
     }
 
-    /// Does one run and remembers it. An exit code when there is nothing more to say.
-    fn run(&mut self, names: &[String], daily: bool) -> Option<u8> {
+    /// Does one run and remembers it. The names nobody knows, or an exit code when there is nothing more to say.
+    fn run(&mut self, names: &[String], daily: bool) -> Result<Vec<String>, u8> {
         let asker = run::asker(&self.store, &self.home, &self.past);
         let tools = run::tools_here(&asker);
         if let Err(e) = self.store.begin() {
-            return Some(self.trouble(&format!("Nothing was updated. Its notes could not be written: {e}.")));
+            return Err(self.trouble(&format!("Nothing was updated. Its notes could not be written: {e}.")));
         }
         let live = !daily && std::io::stderr().is_terminal();
         let draw = live.then(|| Paint::new(true, None, |key| std::env::var(key).ok()));
         let items = run::update(asker, &self.past, names, draw);
         let (n, m) = (items.iter().filter(|i| i.state != board::State::NotTried).count(), items.len());
-        let unknown = names.iter().find(|name| !items.iter().any(|i| i.name == **name)).cloned();
+        // A name can also be on a list that could not be read.
+        let unknown = names.iter().filter(|name| !items.iter().any(|i| i.name == **name || i.kind == "list")).cloned().collect();
         self.past.add(&Run { items, named: !names.is_empty(), daily, now: sys::now() });
         if !daily {
-            self.past.path = std::env::var("PATH").unwrap_or_default();
+            self.past.learn();
         }
         if names.is_empty() && !sys::stopping() {
             self.past.tools = tools;
@@ -309,9 +370,9 @@ impl App {
         self.store.end();
         if sys::stopping() {
             self.trouble(&format!("Stopped. {n} of {m} were checked. The others are as they were."));
-            return Some(STOPPED);
+            return Err(STOPPED);
         }
-        unknown.map(|name| self.unknown(&name))
+        Ok(unknown)
     }
 }
 

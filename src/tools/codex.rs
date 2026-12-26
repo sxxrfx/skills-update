@@ -21,9 +21,9 @@ pub fn update(c: &Ctx) {
         }
         return;
     }
-    let list = c.asker.ask("codex", &["plugin", "marketplace", "list", "--json"], c.home(), None);
+    let list = c.asker.ask("codex", &["plugin", "marketplace", "list", "--json"], c.home(), &[]);
     let Some(Value::Array(all)) = json_in(&list.out).map(|v| v["marketplaces"].clone()) else {
-        return c.no_list(KIND, AGENT, "Codex plugins", &list);
+        return c.no_list(KIND, "Codex plugins", false, &why(&list, None), Some(&list));
     };
     let mut found = Vec::new();
     for m in all.iter().filter(|m| m["marketplaceSource"]["sourceType"] == "git") {
@@ -46,13 +46,16 @@ fn one(c: &Ctx, id: usize, name: &str, root: &Path) {
         Ok(job) => job,
         Err(e) => return c.no_copy(id, &e),
     };
-    let answer = c.asker.ask("codex", &["plugin", "marketplace", "upgrade", name, "--json"], c.home(), Some(&job));
+    let answer = c.asker.ask("codex", &["plugin", "marketplace", "upgrade", name, "--json"], c.home(), &[&job]);
     c.log(id, &answer);
     let after = revision(root);
     // Codex says "upgraded" also when it fetched the same thing again, so only the disk tells what is new.
-    let chosen = json_in(&answer.out).is_some_and(|v| v["selectedMarketplaces"].as_array().is_some_and(|a| a.iter().any(|m| m == name)));
-    if answer.end != End::Exit(0) || !chosen {
-        c.undo(id, &job, &[0], State::Failed(why(&answer, None)));
+    let said = json_in(&answer.out).unwrap_or_default();
+    let chosen = said["selectedMarketplaces"].as_array().is_some_and(|a| a.iter().any(|m| m == name));
+    let error =
+        said["errors"].as_array().and_then(|a| a.first()).map(|e| e["message"].as_str().unwrap_or("It did not say what went wrong"));
+    if answer.end != End::Exit(0) || !chosen || error.is_some() {
+        c.undo(id, &job, &[0], State::Failed(why(&answer, error)));
     } else if after.is_empty() {
         c.undo(id, &job, &[0], State::Failed(Why::later("Only half of the new version arrived, so the old one stays.")));
     } else if after == before {

@@ -3,7 +3,7 @@
 use crate::ask::{Answer, Asker};
 use crate::board::{Board, Item, State};
 use crate::keep::Job;
-use crate::why::{Why, why};
+use crate::why::Why;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,7 +69,11 @@ impl Ctx {
     }
 
     pub fn memo(&self, kind: &str, name: &str, agent: &str) -> &str {
-        self.past.iter().find(|r| r["kind"] == kind && r["name"] == name && r["agent"] == agent).and_then(|r| r["memo"].as_str()).unwrap_or_default()
+        self.past
+            .iter()
+            .find(|r| r["kind"] == kind && r["name"] == name && r["agent"] == agent)
+            .and_then(|r| r["memo"].as_str())
+            .unwrap_or_default()
     }
 
     pub fn fail(&self, id: usize, why: Why) {
@@ -84,18 +88,28 @@ impl Ctx {
         });
     }
 
-    /// For a tool that could not say what it has. Skills that were asked for by name are known from the last run.
-    pub fn no_list(&self, kind: &'static str, agent: &str, name: &str, answer: &Answer) {
+    /// For a list of skills that cannot be read. Those of the last run are known, and what was learned about them has to
+    /// be kept. `one` stands for them all when naming each would say the same thing many times.
+    pub fn no_list(&self, kind: &'static str, one: &str, each: bool, why: &Why, answer: Option<&Answer>) {
         let failed = |item: Item| {
             let id = self.board.add(item);
-            self.log(id, answer);
-            self.fail(id, why(answer, None));
+            if let Some(answer) = answer {
+                self.log(id, answer);
+            }
+            self.fail(id, why.clone());
         };
-        if self.wanted.is_empty() {
-            return failed(Item::new("list", "", name, ""));
+        let text = |r: &Value, key: &str| r[key].as_str().unwrap_or_default().to_string();
+        let known: Vec<&Value> = self.past.iter().filter(|r| r["kind"] == kind && self.wants(&text(r, "name"))).collect();
+        let named = !self.wanted.is_empty();
+        // A name nobody knows may be on the list that could not be read.
+        let missing =
+            if named { self.wanted.iter().any(|w| !self.past.iter().any(|r| r["name"] == **w)) } else { !each || known.is_empty() };
+        if named || each {
+            known.iter().for_each(|r| failed(Item::new(kind, &text(r, "agent"), text(r, "name"), text(r, "version"))));
         }
-        let known = self.past.iter().filter(|r| r["kind"] == kind).filter_map(|r| r["name"].as_str());
-        known.filter(|n| self.wants(n)).for_each(|n| failed(Item::new(kind, agent, n, "")));
+        if missing {
+            failed(Item::new("list", "", one, ""));
+        }
     }
 
     /// The state of skills whose tool is not there. Once it was, that needs the person; later it is only mentioned.
@@ -159,8 +173,15 @@ pub fn read_json(file: &Path) -> Value {
 
 /// What changed between two versions, short enough to read.
 pub fn diff(old: &Path, new: &Path) -> String {
-    let Ok(done) = std::process::Command::new("/usr/bin/diff").args(["-ruN", "-x", ".git", "-x", ".DS_Store", "-x", ".in_use"]).arg(old).arg(new).output() else { return String::new() };
-    let text = String::from_utf8_lossy(&done.stdout);
+    let Ok(done) = std::process::Command::new("/usr/bin/diff")
+        .args(["-ruN", "-x", ".git", "-x", ".DS_Store", "-x", ".in_use"])
+        .arg(old)
+        .arg(new)
+        .output()
+    else {
+        return String::new();
+    };
+    let text = crate::ask::plain(&String::from_utf8_lossy(&done.stdout));
     let mut lines: Vec<String> = Vec::new();
     for l in text.lines() {
         if let Some(path) = l.strip_prefix("+++ ") {

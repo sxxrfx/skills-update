@@ -14,9 +14,14 @@ pub fn update(c: &Ctx) {
     let root = c.home().join(".gemini");
     let mut found = Vec::new();
     for e in fs::read_dir(root.join("extensions")).into_iter().flatten().flatten() {
-        let config = read_json(&e.path().join("gemini-extension.json"));
-        if let Some(name) = config["name"].as_str() {
+        let (config, folder) = (e.path().join("gemini-extension.json"), e.file_name().to_string_lossy().into_owned());
+        if let Some(name) = read_json(&config)["name"].as_str() {
             found.extend(c.add(Item::new(KIND, AGENT, name, version(&e.path()))).map(|id| (id, name.to_string(), e.path())));
+        } else if config.exists() || c.past.iter().any(|r| r["kind"] == KIND && r["name"] == folder.as_str()) {
+            // Gemini CLI leaves out what it cannot read, and does not say so in a way that ends up anywhere.
+            if let Some(id) = c.add(Item::new(KIND, AGENT, folder, "")) {
+                c.fail(id, Why::yours("Part of it is missing on this computer. Install it again.", None));
+            }
         }
     }
     found.sort();
@@ -39,11 +44,15 @@ fn one(c: &Ctx, id: usize, name: &str, dir: &Path, signed: &Path) {
         Ok(job) => job,
         Err(e) => return c.no_copy(id, &e),
     };
-    let answer = c.asker.ask("gemini", &["extensions", "update", name], c.home(), Some(&job));
+    let answer = c.asker.ask("gemini", &["extensions", "update", name], c.home(), &[&job]);
     c.log(id, &answer);
     let all = answer.all();
     let says = |words: &str| all.contains(words);
-    let bad = all.lines().find(|l| { let l = l.to_lowercase(); ["fail", "error", "not found", "no git remotes", "unable to", "could not", "cannot"].iter().any(|w| l.contains(w)) });
+    let quoted = format!("\"{name}\"");
+    let bad = all.lines().find(|l| {
+        let l = l.replace(&quoted, "").to_lowercase();
+        ["fail", "error", "not found", "no git remotes", "unable to", "could not", "cannot"].iter().any(|w| l.contains(w))
+    });
     let undo = |then: State| c.undo(id, &job, &[0, 1], then);
     if answer.good() && says("missing install metadata") {
         undo(State::Skipped("It has no source to update from.".into()));

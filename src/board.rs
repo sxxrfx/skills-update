@@ -1,5 +1,6 @@
 //! The list every skill is on from the moment it is found, as not tried, until something proves otherwise.
 use crate::answer::{Paint, bar};
+use crate::ask::plain;
 use crate::why::{STOPPED, Why};
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -8,7 +9,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub enum State {
     NotTried,
     Unchanged,
-    Updated { from: String, to: String },
+    Updated {
+        from: String,
+        to: String,
+    },
     /// Left alone on purpose, and why.
     Skipped(String),
     Failed(Why),
@@ -33,7 +37,17 @@ pub struct Item {
 
 impl Item {
     pub fn new(kind: &'static str, agent: &str, name: impl Into<String>, version: impl Into<String>) -> Item {
-        Item { name: name.into(), agent: agent.into(), kind, version: version.into(), state: State::NotTried, log: String::new(), diff: String::new(), memo: String::new() }
+        // Names come from other people, and must not steer the terminal.
+        Item {
+            name: plain(&name.into()),
+            agent: agent.into(),
+            kind,
+            version: plain(&version.into()),
+            state: State::NotTried,
+            log: String::new(),
+            diff: String::new(),
+            memo: String::new(),
+        }
     }
 }
 
