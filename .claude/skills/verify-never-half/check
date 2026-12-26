@@ -22,6 +22,8 @@ C
   (cd "$d" && java -Xmx700m -XX:+UseParallelGC -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -deadlock -workers "${WORKERS:-2}" -metadir "$d/states" NeverHalf > out 2>&1)
   rm -rf "$d/states"
 }
+# TLC says one or the other when it got to its end. On a full computer it can be killed before that.
+finished() { grep -Eq "No error has been found|^Error: (Invariant|Temporal properties)" "$tmp/$1/out"; }
 broken() { sed -n 's/^Error: Invariant \([A-Za-z]*\) is violated.*/\1/p; s/^Error: Temporal properties were violated.*/EveryRunEnds/p' "$tmp/$1/out" | head -1; }
 
 bad=0
@@ -35,8 +37,10 @@ for g in ${@:-$guards}; do
   [ "$(jobs -p | wc -l)" -ge "${AT_ONCE:-3}" ] && wait
 done; wait
 for g in ${@:-$guards}; do
+  finished "$g" || { rm -rf "$tmp/$g"; run "$g" "\"$g\""; }
   b=$(broken "$g")
-  if [ -n "$b" ]; then printf '%-20s taken out breaks %s\n' "$g" "$b"; else printf '%-20s TAKEN OUT BREAKS NOTHING\n' "$g"; bad=1; fi
+  if ! finished "$g"; then printf '%-20s DID NOT RUN TO ITS END, twice:\n' "$g"; tail -5 "$tmp/$g/out"; bad=1
+  elif [ -n "$b" ]; then printf '%-20s taken out breaks %s\n' "$g" "$b"; else printf '%-20s TAKEN OUT BREAKS NOTHING\n' "$g"; bad=1; fi
   [ -n "${TRACE:-}" ] && cat "$tmp/$g/out"
 done
 exit $bad
