@@ -165,6 +165,16 @@ impl World {
         serde_json::from_str(&self.control(&["check", self.dir.to_str().unwrap()])).unwrap()
     }
 
+    /// Waits for something to happen, but not for ever.
+    #[track_caller]
+    pub fn until(&self, what: &str, happened: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !happened() {
+            assert!(began.elapsed() < Duration::from_secs(30), "waited too long for {what}: {:?}", self.disk());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[track_caller]
     pub fn all_whole(&self, note: &str) {
         let disk = self.disk();

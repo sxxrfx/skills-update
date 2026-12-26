@@ -157,9 +157,7 @@ fn an_edit_at_any_moment_stays() {
         let file = if kind == "skills" { w.home(".agents/skills/type-hints") } else { w.home(name) }.join("guide/a.md");
         let said = std::thread::scope(|s| {
             let run = s.spawn(|| w.run_with(&["--json"], &[("STEP_LOG", log.to_str().unwrap()), ("STEP_WAIT", step)]));
-            while !fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.ends_with(&format!(" {step}"))) {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            w.until(step, || fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.ends_with(&format!(" {step}"))));
             fs::write(&file, "my own words\nVersion 1.0.0\n").unwrap();
             run.join().unwrap()
         });

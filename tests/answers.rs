@@ -163,6 +163,34 @@ fn your_own_edits_stay() {
     }
 }
 
+/// An editor or a shell prompt keeps asking git about the folder, and git leaves its lock there for a moment each time.
+#[test]
+fn a_clone_someone_is_looking_at_is_updated() {
+    let clone = ".codex/skills/tidy-tests";
+    for n in 0..6 {
+        let w = World::new("empty");
+        w.add("clone", clone, "1.0.0", "2.0.0");
+        let lock = w.home(clone).join(".git/index.lock");
+        if n == 0 {
+            fs::write(&lock, "").unwrap();
+        }
+        let done = std::sync::atomic::AtomicBool::new(n == 0);
+        let said = std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = fs::write(&lock, "");
+                    let _ = fs::remove_file(&lock);
+                });
+            }
+            let said = w.run(&["--json"]);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            said
+        });
+        assert_eq!(said.names("updated"), ["tidy-tests"], "{n}: {}", said.out);
+        assert_eq!(w.disk()["tidy-tests"], "2.0.0", "{n}");
+    }
+}
+
 /// A tool that ignores a polite request to stop, and one whose helper goes on writing.
 #[test]
 fn a_tool_that_does_not_want_to_stop_is_stopped() {
@@ -224,9 +252,7 @@ fn a_run_that_is_killed_while_another_waits_is_put_right() {
     let w = World::one_of_each();
     w.rule("gemini => hang-at 4");
     let mut first = w.command(&["--daily"]).spawn().unwrap();
-    while !w.calls().iter().any(|c| c.starts_with("gemini")) || w.disk()["map-maker"] == "1.0.0" {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    w.until("the hanging update", || w.calls().iter().any(|c| c.starts_with("gemini")) && w.disk()["map-maker"] != "1.0.0");
     std::thread::scope(|s| {
         let second = s.spawn(|| w.run(&["--json"]));
         std::thread::sleep(Duration::from_millis(200));
@@ -244,9 +270,9 @@ fn stopping_leaves_everything_whole_and_says_how_far_it_was() {
     w.rule("gemini => hang-at 4");
     let out = w.dir.join("said");
     let mut run = w.command(&[]).stderr(fs::File::create(&out).unwrap()).stdout(std::process::Stdio::null()).spawn().unwrap();
-    while !w.calls().iter().any(|c| c.starts_with("gemini")) || w.disk()["map-maker"] == "1.0.0" || w.disk()["type-hints"] != "2.0.0" {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // Until the five others are done and only the hanging one still has its copies.
+    let open = || fs::read_dir(w.state().join("open")).map_or(0, Iterator::count);
+    w.until("five skills", || w.disk().iter().all(|(name, v)| if name == "map-maker" { v.starts_with("BROKEN") } else { v == "2.0.0" }) && open() == 1);
     std::process::Command::new("/bin/kill").args(["-INT", &run.id().to_string()]).status().unwrap();
     assert_eq!(run.wait().unwrap().code(), Some(130));
     let said = fs::read_to_string(out).unwrap();

@@ -70,17 +70,21 @@ pub fn swap(a: &Path, b: &Path) -> io::Result<()> {
 
 /// Copies a file or a whole folder. On a Mac the copy shares its blocks with the original until one of them changes.
 pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
-    remove(to)?;
     #[cfg(target_os = "macos")]
     {
         // CLONE_NOFOLLOW in sys/clonefile.h.
         const NOFOLLOW: u32 = 1;
         let (a, b) = (c_path(from)?, c_path(to)?);
-        // SAFETY: both are valid C strings that outlive the call.
-        if done(unsafe { libc::clonefile(a.as_ptr(), b.as_ptr(), NOFOLLOW) }).is_ok() {
-            return Ok(());
+        // A file that goes away meanwhile ends the copy, so it gets a few tries.
+        for _ in 0..3 {
+            remove(to)?;
+            // SAFETY: both are valid C strings that outlive the call.
+            if done(unsafe { libc::clonefile(a.as_ptr(), b.as_ptr(), NOFOLLOW) }).is_ok() {
+                return Ok(());
+            }
         }
     }
+    remove(to)?;
     let end = std::process::Command::new("/bin/cp").arg("-pPR").arg(from).arg(to).output()?;
     if end.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&end.stderr).trim().to_string())) }
 }
@@ -115,7 +119,12 @@ pub fn files(dir: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
     let mut queue = vec![dir.to_path_buf()];
     while let Some(d) = queue.pop() {
         for e in fs::read_dir(d)? {
-            let (path, details) = { let e = e?; (e.path(), e.metadata()?) };
+            let e = e?;
+            // What went away since the folder was listed is not part of it.
+            let (path, details) = match e.metadata() {
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound => continue,
+                details => (e.path(), details?),
+            };
             if details.is_dir() { queue.push(path) } else if path.file_name().is_some_and(|n| n != ".DS_Store") { found.push((path, details)) }
         }
     }

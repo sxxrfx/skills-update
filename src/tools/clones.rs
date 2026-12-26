@@ -94,6 +94,9 @@ fn pull(c: &Ctx, clone: &Clone, before: &str) {
         Ok(job) => job,
         Err(e) => return c.no_copy(id, &e),
     };
+    // An editor or a prompt may have been asking git about the clone just then. Its lock was copied, but nobody holds it
+    // in the copy.
+    let _ = crate::sys::remove(&job.copy(0).join(".git/index.lock"));
     let copy = job.copy(0).to_string_lossy().into_owned();
     let git = |args: &[&str]| c.asker.ask("git", &[&["-C", copy.as_str()], args].concat(), c.home(), Some(&job));
     // A clone can be told that its files are somewhere else. Then the copy would write in the original.
