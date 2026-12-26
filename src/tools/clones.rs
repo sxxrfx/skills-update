@@ -1,0 +1,138 @@
+//! Skill folders that are git clones. The new version is fetched into a copy, and the finished copy takes the place of
+//! the folder in one move, so there is no moment with half a skill.
+use super::{Ctx, FOLDERS, beside, diff, real, short};
+use crate::ask::Answer;
+use crate::board::{EDITED, Item, State};
+use crate::keep::{Job, staged};
+use crate::why::Why;
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+pub const KIND: &str = "clone";
+
+pub struct Clone {
+    pub dir: PathBuf,
+    on_board: usize,
+}
+
+/// Every clone once, also when several agents reach it through links.
+pub fn find(c: &Ctx) -> Vec<Clone> {
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for (agent, folder) in FOLDERS {
+        let base = c.home().join(folder);
+        // A whole skills folder can be one clone, or each skill can be its own.
+        let dirs = if base.join(".git").exists() { vec![base.clone()] } else { super::skills_in(&base) };
+        for dir in dirs.into_iter().filter(|d| d.join(".git").exists()) {
+            let name = if dir == base { folder.to_string() } else { dir.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+            let dir = real(&dir);
+            if seen.insert(dir.clone()) {
+                found.extend(c.add(Item::new(KIND, agent, name, "")).map(|on_board| Clone { dir, on_board }));
+            }
+        }
+    }
+    found
+}
+
+pub fn update(c: &Ctx, all: &[Clone]) {
+    beside(all, 8, |clone| one(c, clone));
+}
+
+fn git(c: &Ctx, clone: &Clone, args: &[&str]) -> Answer {
+    c.asker.ask("git", &[&["-C", &clone.dir.to_string_lossy()], args].concat(), c.home(), None)
+}
+
+/// Changes that are the person's own. The Finder's notes are not.
+fn edits(status: &str) -> bool {
+    status.lines().any(|l| !l.starts_with('#') && !l.ends_with(".DS_Store"))
+}
+
+fn one(c: &Ctx, clone: &Clone) {
+    let id = clone.on_board;
+    let skip = |text: &str| c.board.set(id, State::Skipped(text.into()));
+    let status = git(c, clone, &["status", "--porcelain=v2", "--branch"]);
+    if !status.good() {
+        c.log(id, &status);
+        return c.fail(id, c.why(&status, None));
+    }
+    let said = |key: &str| status.out.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default().trim().to_string();
+    let (before, branch) = (said("# branch.oid "), said("# branch.head "));
+    c.board.change(id, |i| i.version = short(&before));
+    if clone.dir.join(".git").is_file() {
+        return skip("It is part of another clone. Update it there.");
+    }
+    if said("# branch.upstream ").is_empty() {
+        return skip("It has no source to update from.");
+    }
+    if edits(&status.out) {
+        return skip(EDITED);
+    }
+    let branch = format!("refs/heads/{branch}");
+    let source = git(c, clone, &["for-each-ref", "--format=%(upstream:remotename) %(upstream:remoteref)", &branch]);
+    let Some((remote, name)) = source.out.trim().split_once(' ') else {
+        c.log(id, &source);
+        return c.fail(id, c.why(&source, None));
+    };
+    let newest = git(c, clone, &["ls-remote", remote, name]);
+    c.log(id, &newest);
+    if !newest.good() {
+        return c.fail(id, c.why(&newest, None));
+    }
+    let Some(newest) = newest.out.split_whitespace().next() else {
+        return c.fail(id, Why::yours(format!("Its source no longer has the branch {}.", name.trim_start_matches("refs/heads/")), None));
+    };
+    if newest == before || (!said("# branch.ab ").starts_with("+0") && git(c, clone, &["merge-base", "--is-ancestor", newest, "HEAD"]).good()) {
+        return c.board.set(id, State::Unchanged);
+    }
+    pull(c, clone, &before);
+}
+
+fn pull(c: &Ctx, clone: &Clone, before: &str) {
+    let id = clone.on_board;
+    let job = match Job::open(&c.asker.state, &format!("clone-{}-{id}", c.board.get(id).name), vec![staged(&clone.dir)]) {
+        Ok(job) => job,
+        Err(e) => return c.no_copy(id, &e),
+    };
+    let copy = job.copy(0).to_string_lossy().into_owned();
+    let git = |args: &[&str]| c.asker.ask("git", &[&["-C", copy.as_str()], args].concat(), c.home(), Some(&job));
+    // A clone can be told that its files are somewhere else. Then the copy would write in the original.
+    let top = git(&["rev-parse", "--show-toplevel"]);
+    if !top.good() || real(top.out.trim().as_ref()) != real(job.copy(0)) {
+        c.fail(id, Why::yours("Its files are kept outside its folder, which this program does not update.", None));
+        return c.close(job, &[id]);
+    }
+    let pulled = git(&["pull", "--ff-only", "--quiet"]);
+    c.log(id, &pulled);
+    let (after, status) = (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"]));
+    let after = after.out.trim();
+    if !pulled.good() {
+        c.fail(id, c.why(&pulled, None));
+    } else if !status.good() || edits(&status.out) || after == before || after.is_empty() {
+        c.fail(id, Why::later("Only half of the new version arrived, so the old one stays."));
+    } else {
+        match job.take(0) {
+            Ok(true) => {
+                let text = diff(job.copy(0), &clone.dir);
+                c.board.change(id, |i| i.diff = text);
+                c.board.set(id, State::Updated { from: short(before), to: short(after) });
+            }
+            Ok(false) => c.board.set(id, State::Skipped(EDITED.into())),
+            Err(e) => c.fail(id, Why::later(format!("The new version could not be put in its place: {e}."))),
+        }
+    }
+    c.close(job, &[id]);
+}
+
+/// Whether one of the clones is a folder that holds other skills on this list.
+pub fn holds(all: &[Clone], others: &[PathBuf]) -> bool {
+    all.iter().any(|clone| others.iter().any(|o| o.starts_with(&clone.dir)))
+}
+
+/// The skills an agent sees in a folder: its folders and links to folders, without the hidden and the managed ones.
+pub fn skills_in(base: &std::path::Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = fs::read_dir(base).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    all.retain(|p| p.is_dir() && p.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.') && n != "synced"));
+    all.sort();
+    all
+}

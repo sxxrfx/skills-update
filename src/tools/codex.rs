@@ -1,0 +1,70 @@
+//! Codex keeps its plugins in marketplaces, and updates a marketplace as a whole.
+use super::{Ctx, diff, json_in, read_json, short};
+use crate::ask::End;
+use crate::board::{Item, State};
+use crate::keep::{Job, folder};
+use crate::why::Why;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+pub const KIND: &str = "codex";
+const AGENT: &str = "Codex";
+
+pub fn update(c: &Ctx) {
+    let root = std::env::var_os("CODEX_HOME").map_or_else(|| c.home().join(".codex"), PathBuf::from).join(".tmp/marketplaces");
+    if c.asker.find("codex").is_none() {
+        for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(i) = (!name.starts_with('.')).then(|| c.add(Item::new(KIND, AGENT, name, ""))).flatten() {
+                c.board.set(i, c.without("codex"));
+            }
+        }
+        return;
+    }
+    let list = c.asker.ask("codex", &["plugin", "marketplace", "list", "--json"], c.home(), None);
+    let Some(Value::Array(all)) = json_in(&list.out).map(|v| v["marketplaces"].clone()) else {
+        if let Some(i) = (!crate::sys::stopping()).then(|| c.add(Item::new(KIND, AGENT, "codex-plugins", ""))).flatten() {
+            c.log(i, &list);
+            c.fail(i, c.why(&list, None));
+        }
+        return;
+    };
+    let mut found = Vec::new();
+    for m in all.iter().filter(|m| m["marketplaceSource"]["sourceType"] == "git") {
+        let (Some(name), Some(root)) = (m["name"].as_str(), m["root"].as_str()) else { continue };
+        let root = PathBuf::from(root);
+        found.extend(c.add(Item::new(KIND, AGENT, name, short(&revision(&root)))).map(|id| (id, name.to_string(), root)));
+    }
+    for (id, name, root) in found {
+        one(c, id, &name, &root);
+    }
+}
+
+fn revision(root: &Path) -> String {
+    read_json(&root.join(".codex-marketplace-install.json"))["revision"].as_str().unwrap_or_default().to_string()
+}
+
+fn one(c: &Ctx, id: usize, name: &str, root: &Path) {
+    let before = revision(root);
+    let job = match Job::open(&c.asker.state, &format!("codex-{name}"), vec![folder(root)]) {
+        Ok(job) => job,
+        Err(e) => return c.no_copy(id, &e),
+    };
+    let answer = c.asker.ask("codex", &["plugin", "marketplace", "upgrade", name, "--json"], c.home(), Some(&job));
+    c.log(id, &answer);
+    let after = revision(root);
+    // Codex says "upgraded" also when it fetched the same thing again, so only the disk tells what is new.
+    let chosen = json_in(&answer.out).is_some_and(|v| v["selectedMarketplaces"].as_array().is_some_and(|a| a.iter().any(|m| m == name)));
+    if answer.end != End::Exit(0) || !chosen {
+        c.undo(id, &job, &[0], c.why(&answer, None));
+    } else if after.is_empty() {
+        c.undo(id, &job, &[0], Why::later("Only half of the new version arrived, so the old one stays."));
+    } else if after == before {
+        c.board.set(id, State::Unchanged);
+    } else {
+        let text = diff(job.copy(0), root);
+        c.board.change(id, |i| i.diff = text);
+        c.board.set(id, State::Updated { from: short(&before), to: short(&after) });
+    }
+    c.close(job, &[id]);
+}
