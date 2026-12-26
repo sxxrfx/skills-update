@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 jar=${TLA_JAR:-$HOME/.cache/tla/tla2tools-1.7.4.jar}
 [ -f "$jar" ] || { echo "no TLA+ tools at $jar; set TLA_JAR"; exit 2; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; trap 'exit 130' INT TERM HUP
-guards="CopyFirst NoteAfterCopies Lock RecoverFirst EndLeftover NumberBeforeStart EndHelpers TimeLimit JudgeByDisk FillHoles AskSourceFirst UntriedIsFailed EditsSeenInCopy KeepEdits LookBeforePutBack PutListBack RenameBeforeDelete"
+guards="CopyFirst NoteAfterCopies Lock RecoverFirst EndLeftover NumberBeforeStart EndHelpers TimeLimit JudgeByDisk FillHoles AskSourceFirst UntriedIsFailed EditsSeenInCopy KeepEdits LookBeforePutBack PutListBack KeepWhatIsStuck RenameBeforeDelete"
 
 run() { # NAME WITHOUT
   d=$tmp/$1; mkdir "$d"; cp "$here/NeverHalf.tla" "$d"

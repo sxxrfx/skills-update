@@ -12,10 +12,11 @@ VARIABLES
   copy, listcopy, mark, job,          \* the copies, what the original was, and the note about them
   tool, at, says, noted, helper,      \* the tool's process, and what it started
   left,     \* an earlier update left half of the new version, and the tool takes that as it is
+  refused,  \* the disk refused once to put the folder back
   reached,  \* whether the source could be reached in this run
   lock, pc, answer, count, kills, edited, stuck
 
-vars == <<kind, place, list, copy, listcopy, mark, job, tool, at, says, noted, helper, left, reached, lock, pc, answer, count, kills, edited, stuck>>
+vars == <<kind, place, list, copy, listcopy, mark, job, tool, at, says, noted, helper, left, refused, reached, lock, pc, answer, count, kills, edited, stuck>>
 
 Has(guard) == guard \notin Without
 Whole == {"old", "new", "mine"}
@@ -24,14 +25,15 @@ Init ==
   /\ kind \in {"inplace", "staged"} /\ place \in {"old", "new"} /\ list = place
   /\ copy = "none" /\ listcopy = "none" /\ mark = "none" /\ job = "none"
   /\ tool = "none" /\ at = 0 /\ says = "none" /\ noted = FALSE /\ helper = FALSE
-  /\ left \in (IF kind = "inplace" THEN BOOLEAN ELSE {FALSE}) /\ reached = TRUE
+  /\ left \in (IF kind = "inplace" THEN BOOLEAN ELSE {FALSE}) /\ refused = FALSE /\ reached = TRUE
   /\ lock = "free" /\ pc = [r \in Runs |-> "idle"] /\ answer = [r \in Runs |-> "none"]
   /\ count = 0 /\ kills = 0 /\ edited = FALSE /\ stuck = FALSE
 
 Go(r, next) == pc' = [pc EXCEPT ![r] = next]
 Disk == <<place, list, copy, listcopy, mark, job>>
 Tool == <<tool, at, says, noted, helper>>
-Rest == <<kind, left, kills, edited>>
+Same == <<kind, left, kills, edited>>
+Rest == <<Same, refused>>
 
 (* ---- putting things back, used after a failure and by the next run ---- *)
 PlaceBack ==
@@ -44,6 +46,8 @@ PlaceBack ==
             ELSE IF copy # mark THEN stuck' = TRUE /\ UNCHANGED <<place, copy>>
             ELSE place' = copy /\ copy' = place /\ UNCHANGED stuck
        ELSE place' = copy /\ copy' = place /\ UNCHANGED stuck
+\* The copy stays then, with its note, and the answer names the skill.
+Refuse(r) == ~refused /\ place # mark /\ refused' = TRUE /\ answer' = [answer EXCEPT ![r] = "stuck"] /\ UNCHANGED <<place, copy, stuck>>
 ListBack ==
   IF listcopy = "none" THEN stuck' = TRUE /\ UNCHANGED list
   ELSE list' = (IF Has("PutListBack") THEN listcopy ELSE list) /\ UNCHANGED stuck
@@ -62,8 +66,10 @@ EndLeftover(r) ==
   /\ IF noted /\ Has("EndLeftover") THEN tool' = "none" /\ helper' = FALSE /\ UNCHANGED <<at, says, noted>> ELSE UNCHANGED Tool
   /\ UNCHANGED <<Disk, Rest, reached, lock, answer, count, stuck>>
 RecoverPlace(r) ==
-  /\ pc[r] = "place back" /\ Go(r, "list back") /\ PlaceBack
-  /\ UNCHANGED <<list, listcopy, mark, job, Tool, Rest, reached, lock, answer, count>>
+  /\ pc[r] = "place back"
+  /\ \/ Go(r, "list back") /\ PlaceBack /\ UNCHANGED <<refused, answer>>
+     \/ Go(r, "told") /\ Refuse(r)
+  /\ UNCHANGED <<list, listcopy, mark, job, Tool, Same, reached, lock, count>>
 RecoverList(r) ==
   /\ pc[r] = "list back" /\ Go(r, "rename leftover") /\ ListBack
   /\ UNCHANGED <<place, copy, listcopy, mark, job, Tool, Rest, reached, lock, answer, count>>
@@ -135,8 +141,10 @@ Judge(r) ==
   /\ place' = (IF Verdict = "updated" /\ place = "holes" /\ Has("FillHoles") THEN "new" ELSE place)
   /\ UNCHANGED <<list, copy, listcopy, mark, job, Tool, Rest, reached, lock, count, stuck>>
 UndoPlace(r) ==
-  /\ pc[r] = "undo place" /\ Go(r, "undo list") /\ PlaceBack
-  /\ UNCHANGED <<list, listcopy, mark, job, Tool, Rest, reached, lock, answer, count>>
+  /\ pc[r] = "undo place" /\ Go(r, "undo list")
+  /\ \/ PlaceBack /\ UNCHANGED <<refused, answer>>
+     \/ Refuse(r)
+  /\ UNCHANGED <<list, listcopy, mark, job, Tool, Same, reached, lock, count>>
 UndoList(r) ==
   /\ pc[r] = "undo list" /\ Go(r, "close") /\ ListBack
   /\ UNCHANGED <<place, copy, listcopy, mark, job, Tool, Rest, reached, lock, answer, count>>
@@ -150,8 +158,9 @@ Taken(r) ==
   /\ UNCHANGED <<Disk, Tool, Rest, reached, lock, count, stuck>>
 
 Close(r) ==
-  /\ pc[r] = "close" /\ Go(r, "clear")
-  /\ IF Has("RenameBeforeDelete") THEN job' = "closed" /\ UNCHANGED <<copy, listcopy>> ELSE copy' = "half" /\ listcopy' = "none" /\ UNCHANGED job
+  /\ pc[r] = "close" /\ Go(r, IF answer[r] = "stuck" /\ Has("KeepWhatIsStuck") THEN "told" ELSE "clear")
+  /\ IF answer[r] = "stuck" /\ Has("KeepWhatIsStuck") THEN UNCHANGED <<copy, listcopy, job>>
+     ELSE IF Has("RenameBeforeDelete") THEN job' = "closed" /\ UNCHANGED <<copy, listcopy>> ELSE copy' = "half" /\ listcopy' = "none" /\ UNCHANGED job
   /\ UNCHANGED <<place, list, mark, Tool, Rest, reached, lock, answer, count, stuck>>
 Clear(r) ==
   /\ pc[r] = "clear" /\ Go(r, "told")
@@ -187,13 +196,13 @@ HelperWrites ==
 (* ---- the world ---- *)
 Edit ==
   /\ kind = "staged" /\ place = "old" /\ ~edited /\ edited' = TRUE /\ place' = "mine"
-  /\ UNCHANGED <<kind, left, kills, list, copy, listcopy, mark, job, Tool, reached, lock, pc, answer, count, stuck>>
+  /\ UNCHANGED <<kind, left, refused, kills, list, copy, listcopy, mark, job, Tool, reached, lock, pc, answer, count, stuck>>
 KillRun(r) ==
   /\ pc[r] # "idle" /\ kills < Kills /\ kills' = kills + 1 /\ Go(r, "idle")
   /\ lock' = (IF lock = r THEN "free" ELSE lock)
   /\ \/ UNCHANGED Tool
      \/ tool' = "none" /\ helper' = FALSE /\ UNCHANGED <<at, says, noted>>
-  /\ UNCHANGED <<Disk, kind, left, edited, reached, answer, count, stuck>>
+  /\ UNCHANGED <<Disk, kind, left, refused, edited, reached, answer, count, stuck>>
 
 Step(r) ==
   \/ EndLeftover(r) \/ RecoverPlace(r) \/ RecoverList(r) \/ RenameLeftover(r) \/ ClearLeftover(r)
@@ -215,7 +224,7 @@ StagedIsAlwaysWhole == kind = "staged" => place \in Whole
 WholeAfterLooking == \A r \in Runs : pc[r] = "look" => Matches /\ Quiet
 \* What a run says is so when it says it.
 SaysWhatIsSo == \A r \in Runs : pc[r] = "told" =>
-  /\ Matches /\ Quiet
+  /\ Quiet /\ (Matches \/ answer[r] = "stuck")
   /\ answer[r] = "updated" => place = "new"
   /\ answer[r] = "unchanged" => reached /\ place = "new"
   /\ answer[r] = "edited" => place = "mine"

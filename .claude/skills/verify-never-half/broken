@@ -4,7 +4,7 @@
   broken            all of them, after the whole program has passed the same tests
   broken GUARD...   only these
 
-The names are the ones in NeverHalf.tla."""
+The names are the ones in NeverHalf.tla, and two more."""
 import concurrent.futures, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -15,22 +15,26 @@ GUARDS = {
     "Lock": ("src/sys.rs", "Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),", "Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Some(f)),", "eight_runs two_runs"),
     "RecoverFirst": ("src/keep.rs", "pub fn recover(state: &Path) -> Vec<Stuck> {", "pub fn recover(state: &Path) -> Vec<Stuck> {\n    if state.exists() {\n        let _ = sys::remove(&state.join(\"open\"));\n        let _ = fs::create_dir_all(state.join(\"open\"));\n        return Vec::new();\n    }", "skills_and_the_program_die"),
     "EndLeftover": ("src/keep.rs", "end_leftover(&dir).and_then(|()| read_note(&dir))", "read_note(&dir).inspect(|_| drop(end_leftover))", "a_run_that_is_killed gemini_goes_on"),
-    "NumberBeforeStart": ("src/ask.rs", "if let Some(note) = &note {", "if let Some(note) = note.as_ref().filter(|_| false) {", "killed_right_after_a_start"),
+    "NumberBeforeStart": ("src/ask.rs", "for note in &notes {", "for note in notes.iter().filter(|_| false) {", "killed_right_after_a_start"),
     "EndHelpers": ("src/ask.rs", "if sys::group_lives(group) && !sys::end_group(group) {", "if false {", "a_helper_that_outlives"),
     "TimeLimit": ("src/ask.rs", "began.elapsed() > self.limit", "began.elapsed() > self.limit * 1000", "a_tool_that_does_not_want"),
     "JudgeByDisk": ("src/tools/claude.rs", '!changed && said["updateOutcome"] == "updated"', "false", "only_says_so"),
     "FillHoles": ("src/tools/claude.rs", "let gaps = damaged(&row, changed);", "let gaps: Vec<PathBuf> = vec![];", "half_a_plugin"),
     "AskSourceFirst": ("src/tools/claude.rs", "if good {", "if good || true {", "not_fine_when_its_marketplace"),
     "UntriedIsFailed": ("src/board.rs", "i.state = State::Failed(Why::later(NOT_REACHED))", "i.state = State::Unchanged", "a_fault_of_its_own"),
-    "EditsSeenInCopy": ("src/tools/packed.rs", "!= Some(&words_of(copy).unwrap_or_default())", "!= Some(&words_of(copy).unwrap_or_default()) && false", "an_edit_at_any"),
+    "EditsSeenInCopy": ("src/tools/packed.rs", "has_more(&memo(before.split(' ').next().unwrap_or_default(), copies), &before)", "false && !copies.is_empty() && before.is_empty()", "an_edit_at_any"),
     "KeepEdits": ("src/keep.rs", "if sys::mark(&k.copy).ok() == k.mark {", "if true {", "an_edit_at_any"),
     "LookBeforePutBack": ("src/keep.rs", "_ if self.in_place() => Ok(()),", "_ if false => Ok(()),", "gemini_and_the_program_die the_repair"),
     "PutListBack": ("src/keep.rs", "(Kind::Entry, _) => self.put_entry_back(),", "(Kind::Entry, _) => Ok(drop(Kept::put_entry_back)),", "gh_dies"),
+    "KeepWhatIsStuck": ("src/keep.rs", "if behind.is_empty() {\n            close(&self.dir)", "if true {\n            close(&self.dir)", "cannot_be_put_back"),
     "RenameBeforeDelete": ("src/keep.rs", 'fs::rename(dir, &old)?;\n    sys::step("closed");\n    clear(&old)', 'clear_slowly(dir)', "the_program_dies"),
+    # The model has one skill and no locked files, so these are only here.
+    "EveryJobKnows": ("src/ask.rs", "for note in &notes {", "for note in notes.iter().take(1) {", "several_skills"),
+    "OnlyWhatCanBeEmptied": ("src/tools/packed.rs", "} else if !folders.iter().all(|d| can_empty(d)) {", "} else if false && can_empty(Path::new(\"/\")) {", "a_locked_file"),
 }
 # More to change in the same file, or to add at its end.
-ALSO = {"NumberBeforeStart": ('sys::step(if job.is_some() { "writing" } else { "started" });', '''sys::step(if job.is_some() { "writing" } else { "started" });
-        if let Some(j) = job {
+ALSO = {"NumberBeforeStart": ('sys::step(if jobs.is_empty() { "started" } else { "writing" });', '''sys::step(if jobs.is_empty() { "started" } else { "writing" });
+        for j in jobs {
             fs::write(j.tool_note(), format!("{} {}", child.id(), sys::began(child.id().cast_signed()).unwrap_or(0)))?;
         }''')}
 EXTRA = {"RenameBeforeDelete": '''

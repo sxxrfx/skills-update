@@ -10,7 +10,7 @@ description: Checks the one promise of skills-update, that a failing, hanging or
 - **`NeverLost`**: at every moment a whole version is in its place, or a whole copy lies beside a note that the next run follows.
 - **`StagedIsAlwaysWhole`**: a skill in git or from `gh` is never half, not even for a moment.
 - **`WholeAfterLooking`**: once a run, or a look at the last one, has begun, everything is whole and nobody writes any more.
-- **`SaysWhatIsSo`**: *updated* means the new version is there, *unchanged* that its source was asked and had nothing newer. Everything else is a failure.
+- **`SaysWhatIsSo`**: *updated* means the new version is there, *unchanged* that its source was asked and had nothing newer. Everything else is a failure, and what could not be put back is named.
 - **`EditsStay`**: what the user changed is still theirs.
 - **`NeverStuck`**, **`EveryRunEnds`**: what was left over can always be put back, and no tool keeps a run for ever.
 
@@ -42,6 +42,7 @@ The feature `steps` lets a test kill the program at a step (`STEP_KILL`), hold i
 | `UndoPlace`, `UndoList` | `Ctx::undo`, `Kept::put_back` |
 | `Take`, `Taken` | `Job::take` |
 | `Close`, `Clear` | `Job::close` |
+| `Refuse`, `stuck` as an answer | a folder the disk won't let go of, such as one with a locked file: `behind` in `Job`, `Stuck` in `keep.rs` |
 | `Start`, `EndLeftover` to `ClearLeftover` | `Store::lock`, `keep::recover` |
 | `ToolWrites`, `HelperWrites` | a tool, and what it leaves running |
 | `left` | an earlier update of Claude Code that broke off |
@@ -65,11 +66,19 @@ The feature `steps` lets a test kill the program at a step (`STEP_KILL`), hold i
 | `KeepEdits` | an edit during the update is overwritten | `Job::take` |
 | `LookBeforePutBack` | put back twice, which brings the half one back | `in_place` in `Kept::put_back` |
 | `PutListBack` | the folder is old and the list says new | `Kept::put_entry_back` |
+| `KeepWhatIsStuck` | the old version can't be put back, and its only whole copy is deleted | `behind` in `Job::close` |
 | `RenameBeforeDelete` | killed while deleting the copy, which is then put back | `keep::close` |
+
+The model has one skill and no locked files, so two more guards are only in `broken`:
+
+| Guard | Without it | Where it is |
+| --- | --- | --- |
+| `EveryJobKnows` | one tool updates several skills, and only the first note knows its number | the loop over `notes` in `ask.rs` |
+| `OnlyWhatCanBeEmptied` | the skills program can't delete the old files, and copies the new ones in between | `sys::can_empty` in `packed.rs` |
 
 ## Bounds
 
-The model: one skill, the daily run and one by hand, three runs, two kills at any moment (of the run alone or with its tool), one edit, a tool that lies, fails, hangs or leaves a helper. Every order within these was tried. `KILLS` and `MOST_RUNS` set others.
+The model: one skill, the daily run and one by hand, three runs, two kills at any moment (of the run alone or with its tool), one edit, a tool that lies, fails, hangs or leaves a helper. The disk refuses once to put something back. Every order within these was tried. `KILLS` and `MOST_RUNS` set others.
 
 The real program: one skill of each of the six kinds. Each tool alone, the program alone, and both together are killed at every step of the tool, and the program at every step of its own; the repair is killed at every step too. After each, one look, one quiet run, and a judge that shares no code with the program.
 

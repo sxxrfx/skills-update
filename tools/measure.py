@@ -1,102 +1,111 @@
 #!/usr/bin/env python3
-"""Times the old and the new program in turn, in throwaway homes with stand-ins for every tool.
+"""Times the old and the new program in turn, in throwaway homes with stand-ins for every tool. About a minute.
 
-    tools/measure.py            both, about a minute and a half
-    tools/measure.py old        only the old one, from the tag pre-v2-2026-12-25
+    tools/measure.py            waits until the computer is at least half idle, then measures and prints JSON
+    tools/measure.py --now      does not wait
 
-Every number is a median with its range. Each run starts from the same home, put back between runs.
+The old one is the script at the tag pre-v2-2026-12-25, and needs Node. Every number is a median with its range. Before
+each run the home is put back to the same start, and after it the disk is checked, so a run that did nothing cannot count.
 """
-import json, os, shutil, statistics, subprocess, sys, tempfile, time
+import json, os, re, shutil, statistics, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAND_IN = f"{ROOT}/target/release/examples/stand_in"
 NEW = f"{ROOT}/target/release/skills-update"
+SLOW = 250
+# What is timed: the home, how long each tool takes, the runs, the arguments, how many skills have to be new afterwards.
+SCENES = {
+    "start": ("empty", 0, 15, ["help"], None),
+    "nothing new": ("quiet", 0, 7, [], 0),
+    "four new, the first run ever": ("quiet", 0, 7, [], 4),
+    f"nothing new, every tool takes {SLOW} ms": ("quiet", SLOW, 5, [], 0),
+}
 
 
-def home(base, name, scene, slow_ms=0):
-    d = f"{base}/{name}"
+def idle():
+    """How much of the processor is free, in percent, over one second."""
+    out = subprocess.run(["top", "-l", "2", "-s", "1", "-n", "0"], capture_output=True, text=True).stdout
+    return float(re.findall(r"([\d.]+)% idle", out)[-1])
+
+
+def home(base, scene, slow, fresh):
+    d = tempfile.mkdtemp(dir=base) + "/world"
     subprocess.run([STAND_IN, "make", d, scene], check=True)
-    if slow_ms:
+    if fresh == 0:
+        # Yesterday's run, which is what most runs come after. The old one keeps no notes, so it makes no difference to it.
+        run([NEW], d)
+    if slow:
         with open(f"{d}/world/rules", "a") as f:
-            for words in ("claude ", "codex ", "gemini ", "pnpm ", "gh skill", " pull ", " ls-remote "):
-                f.write(f"{words} => slow {slow_ms}\n")
+            f.writelines(f"{words} => slow {slow}\n" for words in ("claude ", "codex ", "gemini ", "pnpm ", "gh skill", " pull ", " ls-remote "))
     subprocess.run(["cp", "-cR", f"{d}/home", f"{d}/fresh"], check=True)
     return d
 
 
-def env(d):
-    return {"HOME": f"{d}/home", "STAND_IN": f"{d}/world", "PATH": f"{d}/bin:/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "TERM": "dumb"}
+def disk(d):
+    return json.loads(subprocess.run([STAND_IN, "check", d], capture_output=True, text=True, check=True).stdout)
 
 
 def again(d):
     shutil.rmtree(f"{d}/home")
     subprocess.run(["cp", "-cR", f"{d}/fresh", f"{d}/home"], check=True)
+    open(f"{d}/world/calls", "w").close()
 
 
-def timed(command, d):
+def run(command, d):
+    """Milliseconds, and the most memory the program itself held, without the tools it starts."""
+    env = {"HOME": f"{d}/home", "STAND_IN": f"{d}/world", "PATH": f"{d}/bin:/usr/bin:/bin", "SKILLS_UPDATE_PATH": f"{d}/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "TERM": "dumb"}
+    most, over = [0], threading.Event()
     began = time.perf_counter()
-    done = subprocess.run(command, env=env(d), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    return (time.perf_counter() - began) * 1000, done
+    p = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def look():
+        while not over.wait(0.1):
+            most[0] = max(most[0], int(subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True).stdout.strip() or 0))
+
+    watcher = threading.Thread(target=look)
+    watcher.start()
+    said = p.communicate(timeout=120)[0]
+    took = (time.perf_counter() - began) * 1000
+    over.set()
+    watcher.join()
+    return took, most[0] / 1024, said
 
 
-def peak(command, d):
-    """The most memory the program itself held during a slow run, sampled, without the tools it starts."""
-    p = subprocess.Popen(command, env=env(d), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    most = 0
-    while p.poll() is None:
-        out = subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True).stdout.strip()
-        most = max(most, int(out or 0))
-        time.sleep(0.02)
-    return most / 1024
+def summary(values):
+    return {"median": round(statistics.median(values), 1), "range": [round(min(values), 1), round(max(values), 1)], "runs": len(values)}
 
 
 def main():
-    which = sys.argv[1:] or ["old", "new"]
-    base = tempfile.mkdtemp(prefix="measure-", dir=os.environ.get("TMPDIR"))
+    calm, base, result = [idle()], tempfile.mkdtemp(prefix="measure-", dir=os.environ.get("TMPDIR")), {}
+    while "--now" not in sys.argv and calm[-1] < 50:
+        time.sleep(5)
+        calm = [idle()]
     try:
-        old = f"{base}/old-skills-update"
+        old, node = f"{base}/old-skills-update", shutil.which("node")
         with open(old, "wb") as f:
             f.write(subprocess.run(["git", "-C", ROOT, "show", "pre-v2-2026-12-25:bin/skills-update"], check=True, capture_output=True).stdout)
-        node = shutil.which("node")
         programs = {"old": [node, old], "new": [NEW]}
-        programs = {k: v for k, v in programs.items() if k in which}
-        scenes = {
-            "start": (home(base, "start", "empty"), 15, ["help"]),
-            "20 skills, tools answer at once": (home(base, "quick", "quiet"), 7, []),
-            "20 skills, 5 of them new, tools answer at once": (home(base, "news", "usual"), 7, []),
-            "20 skills, every tool takes 0.5 s": (home(base, "slow", "quiet", 500), 5, []),
-        }
-        result = {}
-        for scene, (d, times, args) in scenes.items():
-            took = {k: [] for k in programs}
+        memory = {k: [] for k in programs}
+        for name, (scene, slow, times, args, fresh) in SCENES.items():
+            d, took = home(base, scene, slow, fresh), {k: [] for k in programs}
             for _ in range(times):
                 for k, command in programs.items():
                     again(d)
-                    open(f"{d}/world/calls", "w").close()
-                    ms, done = timed(command + args, d)
-                    text = done.stdout.decode()
-                    calls = sum(1 for _ in open(f"{d}/world/calls"))
-                    if args != ["help"]:
-                        assert calls > 5, f"{k} did no work: {text}"
-                        state = json.loads(subprocess.run([STAND_IN, "check", d], capture_output=True, text=True).stdout)
-                        assert not [v for v in state.values() if "BROKEN" in v], state
+                    before = disk(d) if fresh is not None else {}
+                    ms, mb, said = run(command + args, d)
+                    if fresh is not None:
+                        after, calls = disk(d), sum(1 for _ in open(f"{d}/world/calls"))
+                        changed = [s for s in after if after[s] != before[s]]
+                        assert calls > 5 and len(changed) == fresh and not any("BROKEN" in v for v in after.values()), f"{k}, {name}: {calls} calls, {changed}\n{said}"
                     took[k].append(ms)
-            for k, all_ms in took.items():
-                result.setdefault(scene, {})[k] = {"median_ms": round(statistics.median(all_ms), 1), "range_ms": [round(min(all_ms), 1), round(max(all_ms), 1)], "runs": len(all_ms)}
-        d = scenes["20 skills, every tool takes 0.5 s"][0]
-        for k, command in programs.items():
-            seen = []
-            for _ in range(3):
-                again(d)
-                seen.append(peak(command, d))
-            result.setdefault("memory", {})[k] = {"median_mb": round(statistics.median(seen), 1), "range_mb": [round(min(seen), 1), round(max(seen), 1)], "runs": 3}
-        size = result["installed size"] = {}
-        if "old" in programs:
-            real = os.path.realpath(node)
-            size["old"] = {"script_kb": round(os.path.getsize(old) / 1000, 1), "node_program_mb": round(os.path.getsize(real) / 1e6, 1)}
-        if "new" in programs:
-            size["new"] = {"program_kb": round(os.path.getsize(NEW) / 1000, 1)}
-        result["load"] = os.getloadavg()[0]
+                    if slow:
+                        memory[k].append(mb)
+            result[f"{name}, ms"] = {k: summary(v) for k, v in took.items()}
+            calm.append(idle())
+        result["memory, MB"] = {k: summary(v) for k, v in memory.items()}
+        real = os.path.realpath(node)
+        result["size, KB"] = {"old script": round(os.path.getsize(old) / 1000, 1), "the Node folder it needs": round(int(subprocess.run(["du", "-sk", os.path.dirname(os.path.dirname(real))], capture_output=True, text=True).stdout.split()[0]) * 1.024), "new": round(os.path.getsize(NEW) / 1000, 1)}
+        result["processor idle between scenes, %"] = calm
         print(json.dumps(result, indent=2))
     finally:
         shutil.rmtree(base, ignore_errors=True)
