@@ -1,8 +1,8 @@
 //! The list every skill is on from the moment it is found, as not tried, until something proves otherwise.
 use crate::answer::{Paint, bar};
 use crate::ask::plain;
+use crate::sys::System;
 use crate::why::{STOPPED, Why};
-use std::io::Write;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,15 +51,16 @@ impl Item {
     }
 }
 
-pub struct Board {
+pub struct Board<'a> {
+    s: &'a dyn System,
     items: Mutex<Vec<Item>>,
     /// Shows how far it is, in a terminal only.
     live: Option<Paint>,
 }
 
-impl Board {
-    pub fn new(live: Option<Paint>) -> Board {
-        Board { items: Mutex::new(Vec::new()), live }
+impl<'a> Board<'a> {
+    pub fn new(s: &'a dyn System, live: Option<Paint>) -> Board<'a> {
+        Board { s, items: Mutex::new(Vec::new()), live }
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Item>> {
@@ -95,16 +96,14 @@ impl Board {
     fn draw(&self, all: &[Item]) {
         if let Some(p) = self.live {
             let n = all.iter().filter(|i| i.state != State::NotTried).count();
-            let mut out = std::io::stderr().lock();
-            let _ = write!(out, "\r\x1b[K{} {n} of {}", bar(p, n, all.len(), 24), all.len());
-            let _ = out.flush();
+            self.s.warn(&format!("\r\x1b[K{} {n} of {}", bar(p, n, all.len(), 24), all.len()));
         }
     }
 
     /// The finished list. A skill nobody reached is a failure, never fine.
     pub fn finish(self, stopped: bool) -> Vec<Item> {
         if self.live.is_some() {
-            let _ = write!(std::io::stderr(), "\r\x1b[K");
+            self.s.warn("\r\x1b[K");
         }
         let mut all = self.items.into_inner().unwrap_or_else(PoisonError::into_inner);
         for i in &mut all {

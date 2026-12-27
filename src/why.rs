@@ -124,13 +124,16 @@ pub fn explain(text: &str) -> Why {
 
 /// The line that names the error, since the very last one is often a progress bar.
 fn sentence(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // What pnpm says while it fetches a program is no reason.
+    let fetching = |l: &str| ["Progress: ", "Packages: "].iter().any(|w| l.starts_with(w)) || l.chars().all(|c| "+-".contains(c));
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !fetching(l)).collect();
     let bad = |l: &&&str| {
         let l = l.to_lowercase();
         ["error", "fail", "fatal", "denied", "invalid", "cannot", "✘"].iter().any(|w| l.contains(w))
     };
     let Some(line) = lines.iter().rfind(bad).or(lines.last()) else { return "It failed without saying why.".into() };
-    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_start_matches("Error: ").trim_start_matches("fatal: ");
+    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_end_matches(':');
+    let line = ["Error: ", "error: ", "fatal: "].iter().find_map(|w| line.strip_prefix(w)).unwrap_or(line);
     let mut short: String = line.chars().take(90).collect();
     if short.len() < line.len() {
         short.push('…');
@@ -157,7 +160,12 @@ mod tests {
     #[test]
     fn an_unknown_reason_is_the_line_that_names_the_error() {
         assert_eq!(explain("Error: the moon is in the way\nProgress: 1\n").text, "The moon is in the way.");
+        assert_eq!(explain("error: these would be overwritten:\n\ta.md\nAborting").text, "These would be overwritten.");
         assert_eq!(explain("").text, "It failed without saying why.");
+        assert_eq!(
+            explain("Packages: +1\n+\nProgress: resolved 1, reused 1, downloaded 0, added 1, done\n").text,
+            "It failed without saying why."
+        );
         assert_eq!(explain(&format!("error {}", "x".repeat(300))).text.chars().count(), 91);
     }
 }

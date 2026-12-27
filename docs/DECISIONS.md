@@ -40,6 +40,11 @@ you or the daily run has stopped. A server that didn't answer is tried again the
 brings its own background, so it reads the same on black and on white. Without color the words and their order say the same.
 The only thing that moves is the progress bar, and it is made of blocks and goes away.
 
+**The computer is handed in.** The program sees the disk, the clock, other processes and the terminal only through one
+trait, `System`. So the tests run the whole program in one process on a computer made of data, film every change of the
+disk, and start again at each of them as if the program had been killed there. That takes seconds for thousands of kills.
+A few tests compare the made-up computer with the real one, and ten use the finished program and real processes.
+
 ## What went
 
 | In the old one | Now |

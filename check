@@ -1,0 +1,52 @@
+#!/bin/sh
+# Proves all that has to be true, the quickest first, and stops at the first thing that isn't.
+#   ./check           what a change can have touched since it last passed
+#   ./check --fresh   everything, and every feature with the program as people get it
+# With `mission` on this computer a part runs again only when a file it reads has changed. Without it all of them run.
+set -u
+start=$(date +%s)
+cd "$(dirname "$0")" || exit 2
+export TMPDIR="${TMPDIR:-/tmp}"
+fresh=
+[ "${1:-}" = --fresh ] && fresh=--fresh
+rust="check Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml"
+never=.claude/skills/verify-never-half drive=.claude/skills/verify-skills-update
+jar=${TLA_JAR:-$HOME/.cache/tla/tla2tools-1.7.4.jar}
+[ -f "$jar" ] || jar=
+
+# All of it waits for one turn among the builds of this computer, and for none when nothing has changed.
+if command -v mission > /dev/null && [ -z "${IN_TURN:-}" ]; then
+  export IN_TURN=1
+  [ -n "$fresh" ] && exec mission heavy -- nice -n 10 ./check --fresh
+  on=; for file in $rust rustfmt.toml src tests examples $never/NeverHalf.tla $never/check $jar; do on="$on --on $file"; done
+  exec mission once --quick --env RUSTFLAGS $on -- nice -n 10 ./check
+fi
+
+part() { # NAME, the files it reads, --, the command
+  name=$1 on=
+  shift
+  while [ "$1" != -- ]; do on="$on --on $1"; shift; done
+  shift
+  printf '\n%s\n' "$name"
+  if command -v mission > /dev/null; then mission once $fresh --env RUSTFLAGS $on -- "$@"; else "$@"; fi ||
+    { printf '\nNot true: %s\n' "$name"; exit 1; }
+}
+tests() { echo "cargo test -q --locked $1 -- --test-threads 4 $2"; }
+
+part "The code is laid out as agreed" $rust rustfmt.toml src tests examples -- cargo fmt --check
+part "The promise and every feature, on a computer made of data" $rust src tests/core tests/stand_ins \
+  -- $(tests "--bin skills-update" "--skip same:: --skip processes::")
+part "The compiler and its critic have nothing to say" $rust src tests examples -- cargo clippy -q --locked --all-targets -- -D warnings
+part "A real disk, git, lock and process do what the made-up ones do" $rust src/sys src/why.rs src/ask.rs tests/core tests/stand_ins \
+  -- $(tests "--bin skills-update" "same:: processes::")
+part "The finished program, killed, hung and stopped for real" $rust src tests/real.rs tests/stand_ins examples \
+  -- sh -c "cargo build -q --locked --profile test --example stand_in && $(tests "--test real" "")"
+
+if [ -n "$jar" ]; then part "The model of the promise, and what breaks without each guard" check $never/NeverHalf.tla $never/check "$jar" -- $never/check
+else printf '\nThe model of the promise: not checked, because the TLA+ tools are not here\n'; fi
+
+if [ -n "$fresh" ]; then
+  part "It builds as people get it" $rust src -- cargo build -q --locked --release
+  part "Every feature, with the program as people get it" check target/release/skills-update target/debug/examples/stand_in $drive -- $drive/drive run
+fi
+printf '\nAll of it is true. It took %s s.\n' $(($(date +%s) - start))

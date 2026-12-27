@@ -3,9 +3,9 @@
 use crate::ask::{Answer, Asker};
 use crate::board::{Board, Item, State};
 use crate::keep::Job;
+use crate::sys::System;
 use crate::why::Why;
 use serde_json::Value;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -43,9 +43,9 @@ pub const AGENTS: [(&str, &str); 8] = [
     ("Antigravity", "antigravity"),
 ];
 
-pub struct Ctx {
-    pub asker: Asker,
-    pub board: Board,
+pub struct Ctx<'a> {
+    pub asker: Asker<'a>,
+    pub board: Board<'a>,
     /// Only these, when the person named some.
     pub wanted: Vec<String>,
     /// The skills of the last run, by kind and name.
@@ -54,7 +54,11 @@ pub struct Ctx {
     pub had: Vec<String>,
 }
 
-impl Ctx {
+impl<'a> Ctx<'a> {
+    pub fn s(&self) -> &'a dyn System {
+        self.asker.s
+    }
+
     pub fn home(&self) -> &Path {
         &self.asker.home
     }
@@ -145,17 +149,14 @@ impl Ctx {
 }
 
 /// Runs `work` for every item, at most `most` at the same time.
-pub fn beside<T: Sync>(items: &[T], most: usize, work: impl Fn(&T) + Sync) {
+pub fn beside<T: Sync>(s: &dyn System, items: &[T], most: usize, work: impl Fn(&T) + Sync) {
     let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..most.min(items.len()) {
-            s.spawn(|| {
-                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    work(item);
-                }
-            });
+    let hand = || {
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            work(item);
         }
-    });
+    };
+    s.beside((0..most.min(items.len())).map(|_| Box::new(hand) as Box<dyn FnOnce() + Send>).collect());
 }
 
 /// The JSON in what a tool printed, even with other lines around it.
@@ -167,21 +168,13 @@ pub fn json_in(text: &str) -> Option<Value> {
     starts.find_map(|i| serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>().next()?.ok())
 }
 
-pub fn read_json(file: &Path) -> Value {
-    fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+pub fn read_json(s: &dyn System, file: &Path) -> Value {
+    s.text(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
 
 /// What changed between two versions, short enough to read.
-pub fn diff(old: &Path, new: &Path) -> String {
-    let Ok(done) = std::process::Command::new("/usr/bin/diff")
-        .args(["-ruN", "-x", ".git", "-x", ".DS_Store", "-x", ".in_use"])
-        .arg(old)
-        .arg(new)
-        .output()
-    else {
-        return String::new();
-    };
-    let text = crate::ask::plain(&String::from_utf8_lossy(&done.stdout));
+pub fn diff(s: &dyn System, old: &Path, new: &Path) -> String {
+    let text = crate::ask::plain(&s.diff(old, new));
     let mut lines: Vec<String> = Vec::new();
     for l in text.lines() {
         if let Some(path) = l.strip_prefix("+++ ") {
@@ -199,6 +192,6 @@ pub fn short(id: &str) -> String {
     id.chars().take(7).collect()
 }
 
-pub fn real(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+pub fn real(s: &dyn System, path: &Path) -> PathBuf {
+    s.real(path).unwrap_or_else(|_| path.to_path_buf())
 }

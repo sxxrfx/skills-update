@@ -4,11 +4,10 @@ use super::{Ctx, FOLDERS, diff, json_in, read_json, real, short, skills_in};
 use crate::ask::{Answer, End};
 use crate::board::{EDITED, Item, State};
 use crate::keep::{Job, entry, folder, is_far, staged};
-use crate::sys::{can_empty, words_of};
+use crate::sys::{System, can_empty, words_of};
 use crate::why::{Why, explain, why};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const GH: &str = "gh";
@@ -28,9 +27,11 @@ pub fn find(c: &Ctx) -> Vec<Packed> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for (agent, folder) in FOLDERS {
-        for dir in skills_in(&c.home().join(folder)) {
-            let (dir, about) = (real(&dir), about(&dir));
-            let (Some(repo), true) = (about.get("github-repo"), !dir.join(".git").exists() && seen.insert(dir.clone())) else { continue };
+        for dir in skills_in(c.s(), &c.home().join(folder)) {
+            let (dir, about) = (real(c.s(), &dir), about(c.s(), &dir));
+            let (Some(repo), true) = (about.get("github-repo"), !c.s().exists(&dir.join(".git")) && seen.insert(dir.clone())) else {
+                continue;
+            };
             let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let version = about.get("github-tree-sha").map(|s| short(s)).unwrap_or_default();
             if let Some(on_board) = c.add(Item::new(GH, agent, name.clone(), version)) {
@@ -49,16 +50,16 @@ pub fn find(c: &Ctx) -> Vec<Packed> {
 }
 
 /// The simple `key: value` lines at the top of a skill.
-fn about(dir: &Path) -> HashMap<String, String> {
-    let text = fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
+fn about(s: &dyn System, dir: &Path) -> HashMap<String, String> {
+    let text = s.text(&dir.join("SKILL.md")).unwrap_or_default();
     let top = text.strip_prefix("---").and_then(|t| t.split_once("\n---")).map_or("", |(top, _)| top);
     let pairs = top.lines().filter_map(|l| l.split_once(": "));
     pairs.map(|(k, v)| (k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string())).collect()
 }
 
 /// The version of a skill, and what the files in each of its folders say.
-fn memo(version: &str, dirs: &[&Path]) -> String {
-    let mut words: Vec<String> = dirs.iter().map(|d| words_of(d).unwrap_or_default()).collect();
+fn memo(s: &dyn System, version: &str, dirs: &[&Path]) -> String {
+    let mut words: Vec<String> = dirs.iter().map(|d| words_of(s, d).unwrap_or_default()).collect();
     words.sort();
     words.dedup();
     format!("{version} {}", words.join(" "))
@@ -66,7 +67,7 @@ fn memo(version: &str, dirs: &[&Path]) -> String {
 
 /// Whether someone changed the skill since the last run: its files say something else under the same version.
 fn edited(c: &Ctx, id: usize, version: &str, dirs: &[&Path]) -> bool {
-    let now = memo(version, dirs);
+    let now = memo(c.s(), version, dirs);
     let item = c.board.get(id);
     let past = c.memo(item.kind, &item.name, &item.agent).to_string();
     let edited = !version.is_empty() && past.split(' ').next() == Some(version) && has_more(&now, &past);
@@ -81,7 +82,7 @@ fn has_more(now: &str, before: &str) -> bool {
 /// The same, seen in the copies: an edit made after the first look and before the copies were made.
 fn edited_since(c: &Ctx, id: usize, copies: &[&Path]) -> bool {
     let before = c.board.get(id).memo;
-    has_more(&memo(before.split(' ').next().unwrap_or_default(), copies), &before)
+    has_more(&memo(c.s(), before.split(' ').next().unwrap_or_default(), copies), &before)
 }
 
 pub fn with_gh(c: &Ctx, all: &[Packed]) {
@@ -89,7 +90,7 @@ pub fn with_gh(c: &Ctx, all: &[Packed]) {
     let mine: Vec<&Packed> = all
         .iter()
         .filter(|p| {
-            let keep = edited(c, p.on_board, about(&p.dir).get("github-tree-sha").map_or("", String::as_str), &[&p.dir]);
+            let keep = edited(c, p.on_board, about(c.s(), &p.dir).get("github-tree-sha").map_or("", String::as_str), &[&p.dir]);
             if keep {
                 c.board.set(p.on_board, State::Skipped(EDITED.into()));
             }
@@ -97,7 +98,7 @@ pub fn with_gh(c: &Ctx, all: &[Packed]) {
         })
         .collect();
     let (together, alone): (Vec<&Packed>, Vec<&Packed>) =
-        mine.into_iter().partition(|p| !p.path.is_empty() && !is_far(&c.asker.state, &p.dir));
+        mine.into_iter().partition(|p| !p.path.is_empty() && !is_far(c.s(), &c.asker.state, &p.dir));
     if !together.is_empty() {
         match open(c, "gh", &list, &together) {
             Ok(job) => ask_gh(c, job, &together, true),
@@ -111,9 +112,9 @@ pub fn with_gh(c: &Ctx, all: &[Packed]) {
 }
 
 /// The first half of the parts are the skills, the second half their entries in the list.
-fn open(c: &Ctx, name: &str, list: &Path, all: &[&Packed]) -> std::io::Result<Job> {
+fn open<'a>(c: &Ctx<'a>, name: &str, list: &Path, all: &[&Packed]) -> std::io::Result<Job<'a>> {
     let folders = all.iter().map(|p| staged(&p.dir));
-    Job::open(&c.asker.state, name, folders.chain(all.iter().map(|p| entry(list, &["skills", &p.name]))).collect())
+    Job::open(c.s(), &c.asker.state, name, folders.chain(all.iter().map(|p| entry(list, &["skills", &p.name]))).collect())
 }
 
 fn by_itself(c: &Ctx, list: &Path, p: &Packed) {
@@ -174,17 +175,17 @@ fn ask_gh(c: &Ctx, job: Job, all: &[&Packed], numbered: bool) {
 /// Moves the updated copy in, when it is a whole skill with another version.
 fn taken(c: &Ctx, job: &Job, i: usize, p: &Packed, listed: usize) {
     let id = p.on_board;
-    let sha = |dir: &Path| about(dir).get("github-tree-sha").cloned().unwrap_or_default();
+    let sha = |dir: &Path| about(c.s(), dir).get("github-tree-sha").cloned().unwrap_or_default();
     let (from, to) = (sha(&p.dir), sha(job.copy(i)));
     if to.is_empty() || from == to {
         return c.undo(id, job, &[listed], State::Failed(Why::later("gh said it was updated, but nothing changed on the disk.")));
     }
     match job.take(i) {
         Ok(true) => {
-            let text = diff(job.copy(i), &p.dir);
+            let text = diff(c.s(), job.copy(i), &p.dir);
             c.board.change(id, |item| {
                 item.diff = text;
-                item.memo = memo(&to, &[&p.dir]);
+                item.memo = memo(c.s(), &to, &[&p.dir]);
             });
             c.board.set(id, State::Updated { from: short(&from), to: short(&to) });
         }
@@ -208,12 +209,15 @@ struct Listed {
 
 /// The rest of the shared list belongs to the `skills` program. It clears a folder before it fills it again.
 pub fn with_skills(c: &Ctx, by_gh: &[Packed]) {
-    let list = std::env::var_os("XDG_STATE_HOME")
+    let s = c.s();
+    let list = c
+        .asker
+        .var("XDG_STATE_HOME")
         .filter(|d| !d.is_empty())
         .map_or_else(|| c.home().join(".agents"), |d| PathBuf::from(d).join("skills"))
         .join(".skill-lock.json");
-    let known = read_json(&list);
-    if known.is_null() && list.exists() {
+    let known = read_json(s, &list);
+    if known.is_null() && s.exists(&list) {
         return c.no_list(
             SKILLS,
             "Skills from npx skills",
@@ -226,25 +230,25 @@ pub fn with_skills(c: &Ctx, by_gh: &[Packed]) {
     for (name, row) in known["skills"].as_object().into_iter().flatten() {
         let mut seen = HashSet::new();
         // The folder of an agent can be a link as a whole, so that two of these are the same place.
-        let all = FOLDERS.iter().map(|(agent, f)| (*agent, real(&c.home().join(f)).join(name)));
-        let places: Vec<(&str, PathBuf)> = all.filter(|(_, d)| fs::symlink_metadata(d).is_ok() && seen.insert(d.clone())).collect();
+        let all = FOLDERS.iter().map(|(agent, f)| (*agent, real(s, &c.home().join(f)).join(name)));
+        let places: Vec<(&str, PathBuf)> = all.filter(|(_, d)| s.look(d).is_ok() && seen.insert(d.clone())).collect();
         if by_gh.iter().any(|p| p.name == *name)
-            || places.iter().any(|(_, d)| d.join(".git").exists() || about(d).contains_key("github-repo"))
+            || places.iter().any(|(_, d)| s.exists(&d.join(".git")) || about(s, d).contains_key("github-repo"))
         {
             continue;
         }
-        let (links, folders): (Vec<PathBuf>, Vec<PathBuf>) = places.iter().map(|(_, d)| d.clone()).partition(|d| d.is_symlink());
-        let agent = places.iter().find(|(_, d)| d.is_dir()).map_or("Shared", |(agent, _)| agent);
+        let (links, folders): (Vec<PathBuf>, Vec<PathBuf>) = places.iter().map(|(_, d)| d.clone()).partition(|d| s.is_link(d));
+        let agent = places.iter().find(|(_, d)| s.is_dir(d)).map_or("Shared", |(agent, _)| agent);
         let version = row["skillFolderHash"].as_str().unwrap_or_default().to_string();
         let Some(id) = c.add(Item::new(SKILLS, agent, name, short(&version))) else { continue };
         let skip = |text: &str| c.board.set(id, State::Skipped(text.into()));
-        if links.iter().any(|l| l.is_dir() && !folders.contains(&real(l))) {
+        if links.iter().any(|l| s.is_dir(l) && !folders.contains(&real(s, l))) {
             skip("It is a link to a folder of your own, so that stays.");
         } else if folders.is_empty() {
             skip("Its folder is gone.");
         } else if edited(c, id, &version, &folders.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
             skip(EDITED);
-        } else if !folders.iter().all(|d| can_empty(d)) {
+        } else if !folders.iter().all(|d| can_empty(s, d)) {
             // The skills program ignores what it cannot delete, and copies the new files in between.
             c.fail(id, Why::yours("Something in its folder is locked, so it cannot be replaced.", None));
         } else {
@@ -256,45 +260,50 @@ pub fn with_skills(c: &Ctx, by_gh: &[Packed]) {
     }
     let (tool, first) = if c.asker.find("pnpm").is_some() { ("pnpm", "dlx") } else { ("npx", "-y") };
     if c.asker.find(tool).is_none() {
-        return mine.iter().for_each(|s| {
-            c.fail(s.on_board, Why::yours("The program that updates it needs pnpm or npx, and neither is on this computer.", None))
+        return mine.iter().for_each(|p| {
+            c.fail(p.on_board, Why::yours("The program that updates it needs pnpm or npx, and neither is on this computer.", None))
         });
     }
-    let mut open = Vec::new();
-    for s in mine {
-        let parts = s.folders.iter().chain(&s.links).map(folder).chain([entry(&list, &["skills", &s.name])]).collect();
-        match Job::open(&c.asker.state, &format!("skills-{}", s.name), parts) {
-            Ok(job) if edited_since(c, s.on_board, &(0..s.folders.len()).map(|i| job.copy(i)).collect::<Vec<_>>()) => {
-                c.close(job, &[s.on_board]);
-                c.board.set(s.on_board, State::Skipped(EDITED.into()));
-            }
-            Ok(job) => open.push((s, job)),
-            Err(e) => c.no_copy(s.on_board, &e),
+    let mut copied = Vec::new();
+    for p in mine {
+        let parts = p.folders.iter().chain(&p.links).map(folder).chain([entry(&list, &["skills", &p.name])]).collect();
+        match Job::open(s, &c.asker.state, &format!("skills-{}", p.name), parts) {
+            Ok(job) => copied.push((p, job)),
+            Err(e) => c.no_copy(p.on_board, &e),
         }
+    }
+    // The last look before the skills program writes in the real folders, when all the copies are made.
+    let (open, edited): (Vec<_>, Vec<_>) = copied.into_iter().partition(|(p, job)| {
+        let copies: Vec<&Path> = (0..p.folders.len()).map(|i| job.copy(i)).collect();
+        !edited_since(c, p.on_board, &copies) && (0..p.folders.len()).all(|i| job.untouched(i))
+    });
+    for (p, job) in edited {
+        c.close(job, &[p.on_board]);
+        c.board.set(p.on_board, State::Skipped(EDITED.into()));
     }
     if open.is_empty() {
         return;
     }
-    let names: Vec<&str> = open.iter().map(|(s, _)| s.name.as_str()).collect();
+    let names: Vec<&str> = open.iter().map(|(p, _)| p.name.as_str()).collect();
     let jobs: Vec<&Job> = open.iter().map(|(_, job)| job).collect();
     let answer = c.asker.ask(tool, &[&[first, "skills", "update"], names.as_slice(), &["-g", "-y", "--json"]].concat(), c.home(), &jobs);
     let rows = json_in(&answer.out);
-    for (s, job) in open {
-        c.log(s.on_board, &answer);
-        let row = rows.iter().flat_map(|r| r.as_array().into_iter().flatten()).find(|r| r["name"] == s.name.as_str());
-        let now = read_json(&list)["skills"][&s.name]["skillFolderHash"].as_str().unwrap_or_default().to_string();
-        judge(c, &s, &answer, row, &now, &job);
-        c.close(job, &[s.on_board]);
+    for (p, job) in open {
+        c.log(p.on_board, &answer);
+        let row = rows.iter().flat_map(|r| r.as_array().into_iter().flatten()).find(|r| r["name"] == p.name.as_str());
+        let now = read_json(s, &list)["skills"][&p.name]["skillFolderHash"].as_str().unwrap_or_default().to_string();
+        judge(c, &p, &answer, row, &now, &job);
+        c.close(job, &[p.on_board]);
     }
 }
 
-fn judge(c: &Ctx, s: &Listed, answer: &Answer, row: Option<&Value>, now: &str, job: &Job) {
-    let (id, count) = (s.on_board, s.folders.len() + s.links.len());
+fn judge(c: &Ctx, p: &Listed, answer: &Answer, row: Option<&Value>, now: &str, job: &Job) {
+    let (id, count) = (p.on_board, p.folders.len() + p.links.len());
     let every: Vec<usize> = (0..=count).collect();
     let undo = |then: State| c.undo(id, job, &every, then);
-    let whole = s.folders.iter().chain(&s.links).all(|d| d.join("SKILL.md").metadata().is_ok_and(|m| m.len() > 0));
-    let same = (0..s.folders.len()).all(|i| job.untouched(i));
-    let main = &s.folders[0];
+    let whole = p.folders.iter().chain(&p.links).all(|d| c.s().follow(&d.join("SKILL.md")).is_ok_and(|m| m.size > 0));
+    let same = (0..p.folders.len()).all(|i| job.untouched(i));
+    let main = &p.folders[0];
     let (true, Some(row)) = (matches!(answer.end, End::Exit(_)), row) else { return undo(State::Failed(why(answer, None))) };
     match row["status"].as_str().unwrap_or_default() {
         "failed" => undo(State::Failed(why(answer, row["error"].as_str()))),
@@ -312,12 +321,12 @@ fn judge(c: &Ctx, s: &Listed, answer: &Answer, row: Option<&Value>, now: &str, j
         }
         "updated" if same => undo(State::Failed(Why::later("The skills program said it was updated, but nothing changed on the disk."))),
         "updated" => {
-            let text = diff(job.copy(0), main);
+            let text = diff(c.s(), job.copy(0), main);
             c.board.change(id, |i| {
                 i.diff = text;
-                i.memo = memo(now, &s.folders.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+                i.memo = memo(c.s(), now, &p.folders.iter().map(PathBuf::as_path).collect::<Vec<_>>());
             });
-            c.board.set(id, State::Updated { from: short(&s.version), to: short(now) });
+            c.board.set(id, State::Updated { from: short(&p.version), to: short(now) });
         }
         _ => undo(State::Failed(Why::later("The skills program did not say what became of it, so the old version stays."))),
     }

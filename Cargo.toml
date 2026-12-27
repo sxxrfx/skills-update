@@ -10,16 +10,15 @@ license = "MIT"
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 
-[features]
-# Lets a test stop the program at a chosen step. Never on in a build someone uses.
-steps = []
-
-[[test]]
-name = "kills"
-required-features = ["steps"]
-
 [profile.release]
 opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.test]
+opt-level = 1
+debug = false
+
+[profile.test.package."*"]
+opt-level = 3

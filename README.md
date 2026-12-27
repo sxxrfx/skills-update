@@ -76,10 +76,9 @@ Its notes are in `~/.local/state/skills-update`.
 ## Work on it
 
 ```bash
-cargo test --features steps                       # with stand-ins for every tool, and no network
+./check                                           # all that has to be true, the quickest first; no network
+tests/planted                                     # 63 faults planted in a copy, which the tests have to notice
 .claude/skills/verify-skills-update/drive run     # every feature in a terminal of its own, with pictures
-.claude/skills/verify-never-half/check            # the TLA+ model of the promise
-.claude/skills/verify-never-half/broken           # each guard taken out, which the tests have to notice
 tools/measure.py                                  # old and new in turn
 ```
 

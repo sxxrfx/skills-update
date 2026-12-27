@@ -2,9 +2,8 @@
 //! else has to be there.
 use crate::ask::{Asker, End};
 use crate::state::Store;
-use crate::sys;
+use crate::sys::{self, System};
 use serde_json::{Value, json};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,8 +22,8 @@ pub struct Daily {
     pub program: PathBuf,
 }
 
-pub fn read(home: &Path) -> Option<Daily> {
-    let text = fs::read_to_string(plist(home, LABEL)).ok()?;
+pub fn read(s: &dyn System, home: &Path) -> Option<Daily> {
+    let text = s.text(&plist(home, LABEL)).ok()?;
     let after = |key: &str, tag: &str| {
         let rest = text.split_once(&format!("<key>{key}</key>"))?.1.split_once(&format!("<{tag}>"))?.1;
         Some(rest.split_once(&format!("</{tag}>"))?.0.to_string())
@@ -35,10 +34,11 @@ pub fn read(home: &Path) -> Option<Daily> {
 }
 
 /// Whole days since everything was last tried, when that is longer than a daily run explains.
-pub fn missed(daily: Option<&Daily>, full: i64, now: i64) -> Option<(i64, &'static str)> {
+pub fn missed(s: &dyn System, daily: Option<&Daily>, full: i64, now: i64) -> Option<(i64, &'static str)> {
     let daily = daily?;
     let days = (now - full) / 86_400;
-    let cause = if daily.program.exists() { "It is switched on, but did not run to its end." } else { "The program it starts was moved." };
+    let cause =
+        if s.exists(&daily.program) { "It is switched on, but did not run to its end." } else { "The program it starts was moved." };
     (full > 0 && days >= 2).then_some((days, cause))
 }
 
@@ -54,31 +54,25 @@ pub fn time(text: &str) -> Option<(u32, u32)> {
 /// The older job, when launchd still starts it. Two programs that update the same skills would get in each other's way.
 pub fn older(asker: &Asker, home: &Path) -> Option<String> {
     let file = plist(home, OLDER);
-    let on = file.exists() && asker.ask("launchctl", &["print", &target(OLDER)], home, &[]).good();
-    on.then(|| format!("launchctl bootout {} && rm {}", target(OLDER), quoted(&file)))
+    let on = asker.s.exists(&file) && asker.ask("launchctl", &["print", &target(asker.s, OLDER)], home, &[]).good();
+    on.then(|| format!("launchctl bootout {} && rm {}", target(asker.s, OLDER), quoted(&file)))
 }
 
 fn quoted(file: &Path) -> String {
     format!("'{}'", file.display())
 }
 
-fn domain() -> String {
-    // SAFETY: it only asks who runs this program.
-    format!("gui/{}", unsafe { libc::getuid() })
+fn domain(s: &dyn System) -> String {
+    format!("gui/{}", s.user())
 }
 
-fn target(label: &str) -> String {
-    format!("{}/{label}", domain())
-}
-
-/// Where the program can be found tomorrow. A link stays a link, so that a new version behind it is used at once.
-fn this_program() -> io::Result<PathBuf> {
-    std::env::current_exe()
+fn target(s: &dyn System, label: &str) -> String {
+    format!("{}/{label}", domain(s))
 }
 
 /// The line for systems without launchd.
-pub fn cron_line(at: (u32, u32)) -> io::Result<String> {
-    Ok(format!("{} {} * * * {} --daily", at.1, at.0, quoted(&this_program()?)))
+pub fn cron_line(s: &dyn System, at: (u32, u32)) -> io::Result<String> {
+    Ok(format!("{} {} * * * {} --daily", at.1, at.0, quoted(&s.this_program()?)))
 }
 
 pub fn has_launchd(asker: &Asker) -> bool {
@@ -86,7 +80,7 @@ pub fn has_launchd(asker: &Asker) -> bool {
 }
 
 pub fn on(asker: &Asker, store: &Store, home: &Path, at: (u32, u32)) -> io::Result<()> {
-    let file = plist(home, LABEL);
+    let (s, file) = (asker.s, plist(home, LABEL));
     let safe = |p: &Path| p.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let text = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -98,56 +92,56 @@ pub fn on(asker: &Asker, store: &Store, home: &Path, at: (u32, u32)) -> io::Resu
 <key>StandardErrorPath</key><string>{}</string>
 </dict></plist>
 "#,
-        safe(&this_program()?),
+        safe(&s.this_program()?),
         at.0,
         at.1,
         safe(&store.dir.join("daily.log")),
     );
-    fs::create_dir_all(file.parent().unwrap_or(home))?;
-    let old = fs::read_to_string(&file).ok();
-    sys::write_whole(&file, &text)?;
+    s.make_dirs(file.parent().unwrap_or(home))?;
+    let old = s.text(&file).ok();
+    sys::write_whole(s, &file, &text)?;
     start(asker, home, &file).inspect_err(|_| {
         // What was on before stays on.
         let _ = match old {
-            Some(old) => sys::write_whole(&file, &old).and_then(|()| start(asker, home, &file)),
-            None => sys::remove(&file),
+            Some(old) => sys::write_whole(s, &file, &old).and_then(|()| start(asker, home, &file)),
+            None => s.remove(&file),
         };
     })
 }
 
 fn start(asker: &Asker, home: &Path, file: &Path) -> io::Result<()> {
-    asker.ask("launchctl", &["bootout", &target(LABEL)], home, &[]);
+    asker.ask("launchctl", &["bootout", &target(asker.s, LABEL)], home, &[]);
     let mut last = String::new();
     // launchd takes a moment to let go of the old one, and says no until then.
     for _ in 0..25 {
-        let answer = asker.ask("launchctl", &["bootstrap", &domain(), &file.to_string_lossy()], home, &[]);
-        if answer.good() && asker.ask("launchctl", &["print", &target(LABEL)], home, &[]).good() {
+        let answer = asker.ask("launchctl", &["bootstrap", &domain(asker.s), &file.to_string_lossy()], home, &[]);
+        if answer.good() && asker.ask("launchctl", &["print", &target(asker.s, LABEL)], home, &[]).good() {
             return Ok(());
         }
         last = match answer.end {
             End::Exit(n) => format!("launchctl ended with {n}. {}", answer.err.trim()),
             end => format!("launchctl: {end:?}"),
         };
-        std::thread::sleep(Duration::from_millis(200));
+        asker.s.sleep(Duration::from_millis(200));
     }
     Err(io::Error::other(last.trim().to_string()))
 }
 
 pub fn off(asker: &Asker, home: &Path) -> io::Result<()> {
     if has_launchd(asker) {
-        asker.ask("launchctl", &["bootout", &target(LABEL)], home, &[]);
-        if asker.ask("launchctl", &["print", &target(LABEL)], home, &[]).good() {
+        asker.ask("launchctl", &["bootout", &target(asker.s, LABEL)], home, &[]);
+        if asker.ask("launchctl", &["print", &target(asker.s, LABEL)], home, &[]).good() {
             return Err(io::Error::other("launchd still has it"));
         }
     }
-    sys::remove(&plist(home, LABEL))
+    asker.s.remove(&plist(home, LABEL))
 }
 
 /// Whether new terminals already show the one line.
-pub fn nudges(home: &Path) -> bool {
+pub fn nudges(s: &dyn System, home: &Path) -> bool {
     [".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".config/fish/config.fish"]
         .iter()
-        .any(|f| fs::read_to_string(home.join(f)).is_ok_and(|t| t.contains("skills-update nudge")))
+        .any(|f| s.text(&home.join(f)).is_ok_and(|t| t.contains("skills-update nudge")))
 }
 
 pub fn to_json(daily: Option<&Daily>, older: Option<&str>) -> Value {

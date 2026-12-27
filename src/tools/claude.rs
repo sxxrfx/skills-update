@@ -4,10 +4,10 @@ use super::{Ctx, diff, json_in, read_json, real};
 use crate::ask::{Answer, End};
 use crate::board::{Item, State};
 use crate::keep::{Job, at, entry, folder};
+use crate::sys::{System, files};
 use crate::why::{Why, why};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 
@@ -31,11 +31,11 @@ struct Places {
 }
 
 pub fn update(c: &Ctx) {
-    let root = std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(|| c.home().join(".claude"), PathBuf::from);
+    let root = c.asker.var("CLAUDE_CONFIG_DIR").map_or_else(|| c.home().join(".claude"), PathBuf::from);
     let plugins = root.join("plugins");
     let places = Places { record: plugins.join("installed_plugins.json"), plugins };
     if c.asker.find("claude").is_none() {
-        let ids = recorded(&places.record);
+        let ids = recorded(c.s(), &places.record);
         for id in &ids {
             let name = name_of(id, ids.iter().map(String::as_str));
             if let Some(i) = c.add(Item::new(KIND, AGENT, name, "")) {
@@ -51,7 +51,10 @@ pub fn update(c: &Ctx) {
     if ids.is_empty() && (!list.good() || json_in(&list.out).is_none()) {
         return c.no_list(KIND, "Claude Code plugins", false, &why(&list, None), Some(&list));
     }
-    if ids.is_empty() && places.record.exists() && (read_json(&places.record).is_null() || !recorded(&places.record).is_empty()) {
+    if ids.is_empty()
+        && c.s().exists(&places.record)
+        && (read_json(c.s(), &places.record).is_null() || !recorded(c.s(), &places.record).is_empty())
+    {
         return c.no_list(
             KIND,
             "Claude Code plugins",
@@ -68,15 +71,14 @@ pub fn update(c: &Ctx) {
     }
     let markets: Vec<&String> = by_market.keys().collect();
     let (tell, told) = channel::<(String, Answer)>();
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            let tell = tell;
-            super::beside(&markets, 6, |m| {
-                let answer = c.asker.ask("claude", &["plugin", "marketplace", "update", m, "--json"], c.home(), &[]);
-                let _ = tell.send(((*m).clone(), answer));
-            });
+    let refresh = || {
+        let tell = tell;
+        super::beside(c.s(), &markets, 6, |m| {
+            let _ = tell.send(((*m).clone(), refreshed(c, m)));
         });
-        // Refreshing goes side by side. Updating goes one by one, because Claude keeps all plugins in one list.
+    };
+    // Refreshing goes side by side. Updating goes one by one, because Claude keeps all plugins in one list.
+    let follow = || {
         for (market, answer) in told {
             let good = json_in(&answer.out).is_some_and(|v| v["outcome"] == "ok");
             for p in &by_market[&market] {
@@ -89,12 +91,27 @@ pub fn update(c: &Ctx) {
                 }
             }
         }
-    });
+    };
+    c.s().beside(vec![Box::new(refresh), Box::new(follow)]);
+}
+
+/// Fetches what is new in a marketplace. That is no skill, so nothing is copied. The job is there for the next run to
+/// end this command when this run is killed, or it would replace the marketplace while plugins are copied out of it.
+fn refreshed(c: &Ctx, market: &str) -> Answer {
+    let args = ["plugin", "marketplace", "update", market, "--json"];
+    match Job::open(c.s(), &c.asker.state, &format!("market-{market}"), vec![]) {
+        Ok(job) => {
+            let answer = c.asker.ask("claude", &args, c.home(), &[&job]);
+            job.close();
+            answer
+        }
+        Err(e) => Answer { end: End::Stuck, out: String::new(), err: e.to_string(), line: format!("claude {}", args.join(" ")) },
+    }
 }
 
 /// The ids in Claude's own list on the disk.
-fn recorded(record: &Path) -> Vec<String> {
-    read_json(record)["plugins"].as_object().into_iter().flat_map(|p| p.keys().cloned()).collect()
+fn recorded(s: &dyn System, record: &Path) -> Vec<String> {
+    read_json(s, record)["plugins"].as_object().into_iter().flat_map(|p| p.keys().cloned()).collect()
 }
 
 /// The short name of a plugin, or all of its id when another marketplace has one with the same name.
@@ -127,7 +144,7 @@ fn find(c: &Ctx, p: &Value, all: &[Value]) -> Option<(String, Plugin)> {
     };
     match &project {
         None if scope != "user" => return skip("It belongs to one project. Update it from there."),
-        Some(dir) if !dir.exists() => return skip("The project it belongs to is gone."),
+        Some(dir) if !c.s().exists(dir) => return skip("The project it belongs to is gone."),
         _ if market.is_empty() => return skip("It has no source to update from."),
         _ => {}
     }
@@ -146,20 +163,20 @@ fn find(c: &Ctx, p: &Value, all: &[Value]) -> Option<(String, Plugin)> {
 }
 
 fn one(c: &Ctx, places: &Places, market: &str, p: &Plugin) {
-    let (id, record) = (p.on_board, real(&places.record));
+    let (s, id, record) = (c.s(), p.on_board, real(c.s(), &places.record));
     let root = places.plugins.join("marketplaces").join(market);
-    let (source, commit) = (source_of(&root, p), commit_of(&root));
-    let row = installed(&record, p);
+    let (source, commit) = (source_of(s, &root, p), commit_of(s, &root));
+    let row = installed(s, &record, p);
     let damaged = |row: &Value, fresh: bool| match &source {
         // An author can change files without a new version, so only the same commit can be compared file by file.
-        Some(s) if fresh || (commit.is_some() && row["gitCommitSha"].as_str() == commit.as_deref()) => lacks(s, &folder_of(row)),
+        Some(from) if fresh || (commit.is_some() && row["gitCommitSha"].as_str() == commit.as_deref()) => lacks(s, from, &folder_of(row)),
         _ => vec![],
     };
     // Claude has said this version is the newest one of this exact marketplace, and neither has changed since.
     let proof = |version: &str| source.as_ref().and(commit.as_ref()).map(|c| format!("{c} {version}")).unwrap_or_default();
     if !proof("").is_empty()
         && proof(&p.version) == c.memo(KIND, &c.board.get(id).name, AGENT)
-        && folder_of(&row).is_dir()
+        && s.is_dir(&folder_of(&row))
         && damaged(&row, false).is_empty()
     {
         c.board.change(id, |i| i.memo = proof(&p.version));
@@ -169,6 +186,7 @@ fn one(c: &Ctx, places: &Places, market: &str, p: &Plugin) {
         return c.fail(id, Why::yours("Claude Code keeps it in a place this program does not know.", None));
     };
     let job = match Job::open(
+        s,
         &c.asker.state,
         &format!("claude-{}-{}", p.id, p.scope),
         vec![folder(versions), entry(&record, &["plugins", &p.id])],
@@ -179,26 +197,26 @@ fn one(c: &Ctx, places: &Places, market: &str, p: &Plugin) {
     let answer = c.asker.ask("claude", &["plugin", "update", &p.id, "--scope", &p.scope, "--json"], &p.dir, &[&job]);
     c.log(id, &answer);
     let said = json_in(&answer.out).unwrap_or(Value::Null);
-    let row = installed(&record, p);
+    let row = installed(s, &record, p);
     let (now, place) = (row["version"].as_str().unwrap_or_default().to_string(), folder_of(&row));
     let changed = now != p.version;
     // Claude takes a folder that is already there as it is, also when an earlier update was cut off inside it. It then
     // calls it up to date for ever, so what is missing is filled in here, from the same commit.
     let gaps = damaged(&row, changed);
-    let filled = source.as_ref().is_none_or(|s| gaps.iter().all(|f| fill(&s.join(f), &place.join(f)).is_ok()));
+    let filled = source.as_ref().is_none_or(|from| gaps.iter().all(|f| fill(s, &from.join(f), &place.join(f)).is_ok()));
     let undo = |then: State| c.undo(id, &job, &[0, 1], then);
     if said["shownCommand"].is_string() && said["outcome"] != "ok" {
         undo(State::Skipped("Its update runs a command of its own. Look at it first with claude plugin update.".into()));
     } else if said["outcome"] != "ok" || !matches!(answer.end, End::Exit(_)) {
         undo(State::Failed(why(&answer, said["message"].as_str())));
-    } else if !filled || !place.is_dir() {
+    } else if !filled || !s.is_dir(&place) {
         undo(State::Failed(Why::yours("Part of it is missing on this computer. Install it again.", None)));
     } else if !changed && said["updateOutcome"] == "updated" {
         undo(State::Failed(Why::later("Claude Code said it was updated, but nothing changed on the disk.")));
     } else {
         let old = job.copy(0).join(p.folder.file_name().unwrap_or_default());
         c.board.change(id, |i| {
-            i.diff = if changed || !gaps.is_empty() { diff(&old, &place) } else { String::new() };
+            i.diff = if changed || !gaps.is_empty() { diff(s, &old, &place) } else { String::new() };
             i.memo = proof(&now);
         });
         let from = if changed { p.version.clone() } else { "damaged".into() };
@@ -212,8 +230,8 @@ fn folder_of(row: &Value) -> PathBuf {
 }
 
 /// What Claude's list says about this plugin now.
-fn installed(record: &Path, p: &Plugin) -> Value {
-    let all = read_json(record);
+fn installed(s: &dyn System, record: &Path, p: &Plugin) -> Value {
+    let all = read_json(s, record);
     let rows = at(&all, &["plugins", &p.id]).and_then(Value::as_array);
     let row = rows
         .into_iter()
@@ -223,41 +241,40 @@ fn installed(record: &Path, p: &Plugin) -> Value {
 }
 
 /// The plugin's folder inside its marketplace, when that is where it comes from.
-fn source_of(market: &Path, p: &Plugin) -> Option<PathBuf> {
+fn source_of(s: &dyn System, market: &Path, p: &Plugin) -> Option<PathBuf> {
     let name = p.id.rsplit_once('@')?.0;
-    let all = read_json(&market.join(".claude-plugin/marketplace.json"));
+    let all = read_json(s, &market.join(".claude-plugin/marketplace.json"));
     let row = all["plugins"].as_array()?.iter().find(|r| r["name"] == name)?;
-    Some(market.join(row["source"].as_str()?.strip_prefix("./")?)).filter(|d| d.is_dir())
+    Some(market.join(row["source"].as_str()?.strip_prefix("./")?)).filter(|d| s.is_dir(d))
 }
 
 /// Files of the source that are missing in the installed plugin, or were cut off while they were written.
-fn lacks(source: &Path, installed: &Path) -> Vec<PathBuf> {
+fn lacks(s: &dyn System, source: &Path, installed: &Path) -> Vec<PathBuf> {
     let cut = |from: &Path, to: &Path| {
         // A link that leads nowhere is whole when it is there.
-        let (Ok(whole), Ok(there)) = (fs::read(from), fs::read(to)) else { return fs::symlink_metadata(to).is_err() };
+        let (Ok(whole), Ok(there)) = (s.read(from), s.read(to)) else { return s.look(to).is_err() };
         there.len() < whole.len() && whole.starts_with(&there)
     };
-    let all =
-        crate::sys::files(source).unwrap_or_default().into_iter().map(|(f, _)| f.strip_prefix(source).map(Path::to_path_buf).unwrap_or(f));
+    let all = files(s, source).unwrap_or_default().into_iter().map(|(f, _)| f.strip_prefix(source).map(Path::to_path_buf).unwrap_or(f));
     all.filter(|f| !f.starts_with(".git") && cut(&source.join(f), &installed.join(f))).collect()
 }
 
-fn fill(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(to.parent().unwrap_or(to))?;
-    crate::sys::copy(&real(from), to)
+fn fill(s: &dyn System, from: &Path, to: &Path) -> std::io::Result<()> {
+    s.make_dirs(to.parent().unwrap_or(to))?;
+    s.copy(&real(s, from), to)
 }
 
 /// Which state of the marketplace this is.
-fn commit_of(market: &Path) -> Option<String> {
-    if let Ok(sha) = fs::read_to_string(market.join(".gcs-sha")) {
+fn commit_of(s: &dyn System, market: &Path) -> Option<String> {
+    if let Ok(sha) = s.text(&market.join(".gcs-sha")) {
         return Some(sha.trim().to_string());
     }
     let git = market.join(".git");
-    let head = fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = s.text(&git.join("HEAD")).ok()?;
     let Some(name) = head.trim().strip_prefix("ref: ") else { return Some(head.trim().to_string()) };
-    if let Ok(sha) = fs::read_to_string(git.join(name)) {
+    if let Ok(sha) = s.text(&git.join(name)) {
         return Some(sha.trim().to_string());
     }
-    let packed = fs::read_to_string(git.join("packed-refs")).ok()?;
+    let packed = s.text(&git.join("packed-refs")).ok()?;
     packed.lines().find_map(|l| l.strip_suffix(name)).map(|sha| sha.trim().to_string())
 }

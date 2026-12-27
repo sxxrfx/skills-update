@@ -4,10 +4,10 @@ use super::{Ctx, FOLDERS, beside, diff, real, short};
 use crate::ask::{Answer, End};
 use crate::board::{EDITED, Item, State};
 use crate::keep::{Job, staged};
+use crate::sys::{Kind, System};
 use crate::why::{Why, why};
 use std::collections::HashSet;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const KIND: &str = "clone";
 
@@ -21,12 +21,12 @@ pub fn find(c: &Ctx) -> Vec<Clone> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for (agent, folder) in FOLDERS {
-        let base = c.home().join(folder);
+        let (s, base) = (c.s(), c.home().join(folder));
         // A whole skills folder can be one clone, or each skill can be its own.
-        let dirs = if base.join(".git").exists() { vec![base.clone()] } else { super::skills_in(&base) };
-        for dir in dirs.into_iter().filter(|d| d.join(".git").exists()) {
+        let dirs = if s.exists(&base.join(".git")) { vec![base.clone()] } else { super::skills_in(s, &base) };
+        for dir in dirs.into_iter().filter(|d| s.exists(&d.join(".git"))) {
             let name = if dir == base { folder.to_string() } else { dir.file_name().unwrap_or_default().to_string_lossy().into_owned() };
-            let dir = real(&dir);
+            let dir = real(s, &dir);
             if seen.insert(dir.clone()) {
                 found.extend(c.add(Item::new(KIND, agent, name, "")).map(|on_board| Clone { dir, on_board }));
             }
@@ -36,7 +36,7 @@ pub fn find(c: &Ctx) -> Vec<Clone> {
 }
 
 pub fn update(c: &Ctx, all: &[Clone]) {
-    beside(all, 8, |clone| one(c, clone));
+    beside(c.s(), all, 8, |clone| one(c, clone));
 }
 
 fn git(c: &Ctx, clone: &Clone, args: &[&str]) -> Answer {
@@ -59,7 +59,7 @@ fn one(c: &Ctx, clone: &Clone) {
     let said = |key: &str| status.out.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default().trim().to_string();
     let (before, branch) = (said("# branch.oid "), said("# branch.head "));
     c.board.change(id, |i| i.version = short(&before));
-    if clone.dir.join(".git").is_file() {
+    if c.s().follow(&clone.dir.join(".git")).is_ok_and(|f| f.kind == Kind::File) {
         return skip("It is part of another clone. Update it there.");
     }
     if said("# branch.upstream ").is_empty() {
@@ -92,18 +92,22 @@ fn one(c: &Ctx, clone: &Clone) {
 /// `theirs` when nobody here has made a commit, so that a source with a new history can simply be followed.
 fn pull(c: &Ctx, clone: &Clone, before: &str, theirs: bool) {
     let id = clone.on_board;
-    let job = match Job::open(&c.asker.state, &format!("clone-{}-{id}", c.board.get(id).name), vec![staged(&clone.dir)]) {
+    let job = match Job::open(c.s(), &c.asker.state, &format!("clone-{}-{id}", c.board.get(id).name), vec![staged(&clone.dir)]) {
         Ok(job) => job,
         Err(e) => return c.no_copy(id, &e),
     };
     // An editor or a prompt may have been asking git about the clone just then. Its lock was copied, but nobody holds it
     // in the copy.
-    let _ = crate::sys::remove(&job.copy(0).join(".git/index.lock"));
+    let _ = c.s().remove(&job.copy(0).join(".git/index.lock"));
     let copy = job.copy(0).to_string_lossy().into_owned();
     let git = |args: &[&str]| c.asker.ask("git", &[&["-C", copy.as_str()], args].concat(), c.home(), &[&job]);
     // A clone can be told that its files are somewhere else. Then the copy would write in the original.
     let top = git(&["rev-parse", "--show-toplevel"]);
-    if !top.good() || real(top.out.trim().as_ref()) != real(job.copy(0)) {
+    if !top.good() {
+        c.fail(id, why(&top, None));
+        return c.close(job, &[id]);
+    }
+    if real(c.s(), top.out.trim().as_ref()) != real(c.s(), job.copy(0)) {
         c.fail(id, Why::yours("Its files are kept outside its folder, which this program does not update.", None));
         return c.close(job, &[id]);
     }
@@ -118,17 +122,16 @@ fn pull(c: &Ctx, clone: &Clone, before: &str, theirs: bool) {
     }
     c.log(id, &pulled);
     let (after, status) = (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"]));
-    let after = after.out.trim();
-    if !pulled.good() {
-        c.fail(id, why(&pulled, None));
-    } else if !status.good() || edits(&status.out) || after == before || after.is_empty() {
+    if let Some(bad) = [&pulled, &after, &status].into_iter().find(|a| !a.good()) {
+        c.fail(id, why(bad, None));
+    } else if edits(&status.out) || after.out.trim() == before || after.out.trim().is_empty() {
         c.fail(id, Why::later("Only half of the new version arrived, so the old one stays."));
     } else {
         match job.take(0) {
             Ok(true) => {
-                let text = diff(job.copy(0), &clone.dir);
+                let text = diff(c.s(), job.copy(0), &clone.dir);
                 c.board.change(id, |i| i.diff = text);
-                c.board.set(id, State::Updated { from: short(before), to: short(after) });
+                c.board.set(id, State::Updated { from: short(before), to: short(after.out.trim()) });
             }
             Ok(false) => c.board.set(id, State::Skipped(EDITED.into())),
             Err(e) => c.fail(id, Why::later(format!("The new version could not be put in its place: {e}."))),
@@ -143,9 +146,9 @@ pub fn holds(all: &[Clone], others: &[PathBuf]) -> bool {
 }
 
 /// The skills an agent sees in a folder: its folders and links to folders, without the hidden and the managed ones.
-pub fn skills_in(base: &std::path::Path) -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = fs::read_dir(base).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    all.retain(|p| p.is_dir() && p.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.') && n != "synced"));
+pub fn skills_in(s: &dyn System, base: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = s.list(base).unwrap_or_default();
+    all.retain(|p| s.is_dir(p) && p.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.') && n != "synced"));
     all.sort();
     all
 }

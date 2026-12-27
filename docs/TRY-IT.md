@@ -6,7 +6,7 @@ Nothing here has been done for you. The old command and its daily job stay as th
 
 ```bash
 cargo build --release
-cargo build --features steps --example stand_in
+cargo build --example stand_in
 .claude/skills/verify-skills-update/drive launch
 ```
 

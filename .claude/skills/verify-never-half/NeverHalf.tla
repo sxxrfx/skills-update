@@ -1,11 +1,19 @@
 ----------------------------- MODULE NeverHalf -----------------------------
 (* One skill, the tool that updates it, and two runs of skills-update (the daily job and one by hand). Anything can
-   be killed between any two steps. `Without` names the guards that are taken out. *)
-EXTENDS Naturals, FiniteSets
+   be killed between any two steps.
 
-CONSTANTS Runs, Kills, MostRuns, Without
+   One run of the checker goes through many worlds at once: the whole one, where every promise has to hold, and one
+   for each guard, where that guard is taken out and some promise has to break. *)
+EXTENDS Naturals, Sequences, TLC
+
+CONSTANTS Runs, Kills, MostRuns, Worlds
+
+Guards == <<"CopyFirst", "NoteAfterCopies", "Lock", "RecoverFirst", "EndLeftover", "NumberBeforeStart", "EndHelpers",
+  "TimeLimit", "JudgeByDisk", "FillHoles", "AskSourceFirst", "UntriedIsFailed", "EditsSeenInCopy", "KeepEdits",
+  "LookBeforePutBack", "PutListBack", "KeepWhatIsStuck", "RenameBeforeDelete">>
 
 VARIABLES
+  without,  \* the guard that is taken out in this world, or "nothing"
   kind,     \* "inplace": the tool writes the real folder. "staged": it only gets a copy.
   place,    \* the skill's folder
   list,     \* the tool's own list, which has to name the same version
@@ -16,12 +24,15 @@ VARIABLES
   reached,  \* whether the source could be reached in this run
   lock, pc, answer, count, kills, edited, stuck
 
-vars == <<kind, place, list, copy, listcopy, mark, job, tool, at, says, noted, helper, left, refused, reached, lock, pc, answer, count, kills, edited, stuck>>
+vars == <<without, kind, place, list, copy, listcopy, mark, job, tool, at, says, noted, helper, left, refused, reached, lock, pc, answer, count, kills, edited, stuck>>
 
-Has(guard) == guard \notin Without
+Has(guard) == guard # without
 Whole == {"old", "new", "mine"}
+\* One way to break a promise is enough, so a world without a guard is a smaller one.
+Most(whole, broken) == IF without = "nothing" THEN whole ELSE broken
 
 Init ==
+  /\ without \in Worlds
   /\ kind \in {"inplace", "staged"} /\ place \in {"old", "new"} /\ list = place
   /\ copy = "none" /\ listcopy = "none" /\ mark = "none" /\ job = "none"
   /\ tool = "none" /\ at = 0 /\ says = "none" /\ noted = FALSE /\ helper = FALSE
@@ -54,7 +65,7 @@ ListBack ==
 
 (* ---- one run ---- *)
 Start(r) ==
-  /\ pc[r] = "idle" /\ count < MostRuns /\ count' = count + 1
+  /\ pc[r] = "idle" /\ count < Most(MostRuns, 2) /\ count' = count + 1
   /\ IF Has("Lock") THEN lock = "free" /\ tool # "starting" ELSE TRUE
   /\ lock' = r /\ answer' = [answer EXCEPT ![r] = "none"]
   /\ Go(r, IF ~Has("RecoverFirst") THEN "look"
@@ -198,7 +209,7 @@ Edit ==
   /\ kind = "staged" /\ place = "old" /\ ~edited /\ edited' = TRUE /\ place' = "mine"
   /\ UNCHANGED <<kind, left, refused, kills, list, copy, listcopy, mark, job, Tool, reached, lock, pc, answer, count, stuck>>
 KillRun(r) ==
-  /\ pc[r] # "idle" /\ kills < Kills /\ kills' = kills + 1 /\ Go(r, "idle")
+  /\ pc[r] # "idle" /\ kills < Most(Kills, 1) /\ kills' = kills + 1 /\ Go(r, "idle")
   /\ lock' = (IF lock = r THEN "free" ELSE lock)
   /\ \/ UNCHANGED Tool
      \/ tool' = "none" /\ helper' = FALSE /\ UNCHANGED <<at, says, noted>>
@@ -209,8 +220,9 @@ Step(r) ==
   \/ Look(r) \/ Copy(r) \/ CopyList(r) \/ Publish(r) \/ LookForEdits(r) \/ StartTool(r) \/ NoteNumber(r)
   \/ GiveUp(r) \/ SeeEnd(r) \/ EndHelpers(r) \/ Judge(r) \/ UndoPlace(r) \/ UndoList(r)
   \/ Take(r) \/ Taken(r) \/ Close(r) \/ Clear(r) \/ End(r)
-Next == Begin \/ ToolWrites \/ ToolEnds \/ HelperWrites \/ Edit \/ \E r \in Runs : Start(r) \/ Step(r) \/ KillRun(r)
-Spec == Init /\ [][Next]_vars /\ WF_vars(Begin) /\ \A r \in Runs : WF_vars(Step(r))
+Here(action) == action /\ UNCHANGED without
+Next == Here(Begin \/ ToolWrites \/ ToolEnds \/ HelperWrites \/ Edit \/ \E r \in Runs : Start(r) \/ Step(r) \/ KillRun(r))
+Spec == Init /\ [][Next]_vars /\ WF_vars(Here(Begin)) /\ \A r \in Runs : WF_vars(Here(Step(r)))
 
 (* ---- the promises ---- *)
 Quiet == tool = "none" /\ ~helper
@@ -231,5 +243,24 @@ SaysWhatIsSo == \A r \in Runs : pc[r] = "told" =>
 \* What the person changed is still theirs.
 EditsStay == edited => "mine" \in {place, copy} /\ (pc = [r \in Runs |-> "idle"] /\ job = "none" => place = "mine")
 NeverStuck == ~stuck
-EveryRunEnds == \A r \in Runs : pc[r] # "idle" ~> pc[r] = "idle"
+\* A run that waits always has something that is sure to happen.
+NeverHangs == (\E r \in Runs : pc[r] # "idle") => ENABLED Here(Begin) \/ \E r \in Runs : ENABLED Here(Step(r))
+EveryRunEnds == \A r \in Runs : (without = "nothing" /\ pc[r] # "idle") ~> pc[r] = "idle"
+
+(* ---- all worlds in one run ---- *)
+Broken ==
+  CASE ~NeverLost -> "NeverLost"
+    [] ~StagedIsAlwaysWhole -> "StagedIsAlwaysWhole"
+    [] ~WholeAfterLooking -> "WholeAfterLooking"
+    [] ~SaysWhatIsSo -> "SaysWhatIsSo"
+    [] ~EditsStay -> "EditsStay"
+    [] ~NeverStuck -> "NeverStuck"
+    [] without # "nothing" /\ ~NeverHangs -> "NeverHangs"  \* the whole world has EveryRunEnds, which says more
+    [] OTHER -> "nothing"
+Number == CHOOSE n \in 1..Len(Guards) : Guards[n] = without
+ASSUME \A n \in 1..Len(Guards) : TLCSet(n, FALSE)
+\* The first broken promise of a world without a guard is written down, and that world ends there.
+OnlyWithoutAGuard ==
+  Broken = "nothing" \/ (without # "nothing" /\ (TLCGet(Number) \/ (PrintT(<<without, Broken>>) /\ TLCSet(Number, TRUE))))
+StillWhole == without = "nothing" \/ ~TLCGet(Number)
 =============================================================================

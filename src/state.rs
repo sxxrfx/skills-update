@@ -1,10 +1,10 @@
 //! What the program remembers between runs, in one file that is always replaced as a whole.
 use crate::board::{Item, State};
 use crate::keep::{Stuck, any_open, recover};
-use crate::sys;
+use crate::sys::{self, System};
 use crate::why::Why;
 use serde_json::{Value, json};
-use std::fs;
+use std::any::Any;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -135,18 +135,14 @@ impl Past {
     }
 
     /// Remembers what this terminal has set.
-    pub fn learn(&mut self) {
-        self.path = std::env::var("PATH").unwrap_or_default();
-        self.settings =
-            SETTINGS.iter().filter_map(|k| Some(((*k).to_string(), std::env::var(k).ok().filter(|v| !v.is_empty())?))).collect();
+    pub fn learn(&mut self, s: &dyn System) {
+        self.path = s.var("PATH").unwrap_or_default();
+        self.settings = SETTINGS.iter().filter_map(|k| Some(((*k).to_string(), s.var(k).filter(|v| !v.is_empty())?))).collect();
     }
 
-    /// Gives the daily run what a terminal has set.
-    pub fn use_settings(&self) {
-        for (key, value) in self.settings.iter().filter(|(k, _)| SETTINGS.contains(&k.as_str()) && std::env::var_os(k).is_none()) {
-            // SAFETY: the program has only one thread when this is called, right after it started.
-            unsafe { std::env::set_var(key, value) };
-        }
+    /// What a terminal has set, for the daily run.
+    pub fn known_settings(&self) -> Vec<(String, String)> {
+        self.settings.iter().filter(|(k, _)| SETTINGS.contains(&k.as_str())).cloned().collect()
     }
 
     /// Adds a run. What the daily run updated stays news until someone has seen it.
@@ -225,16 +221,17 @@ pub struct Left {
     pub stuck: Vec<Stuck>,
 }
 
-pub struct Store {
+pub struct Store<'a> {
+    pub s: &'a dyn System,
     pub dir: PathBuf,
 }
 
-impl Store {
+impl<'a> Store<'a> {
     /// Always the same folder, whatever a terminal has set. The daily run sees none of that, and both need one lock.
-    pub fn open(home: &Path) -> io::Result<Store> {
+    pub fn open(s: &'a dyn System, home: &Path) -> io::Result<Store<'a>> {
         let dir = home.join(".local/state/skills-update");
-        fs::create_dir_all(dir.join("open"))?;
-        Ok(Store { dir })
+        s.make_dirs(&dir.join("open"))?;
+        Ok(Store { s, dir })
     }
 
     fn file(&self) -> PathBuf {
@@ -246,7 +243,7 @@ impl Store {
     }
 
     pub fn load(&self) -> Past {
-        let all: Value = fs::read_to_string(self.file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let all: Value = self.s.text(&self.file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let list = |key: &str| all[key].as_array().cloned().unwrap_or_default();
         Past {
             rows: list("skills").iter().map(Row::from_json).collect(),
@@ -271,40 +268,40 @@ impl Store {
     pub fn save(&self, p: &Past) -> io::Result<()> {
         let days: Vec<Value> = p.days.iter().map(|d| json!({"day": d.number, "updated": d.updated, "failed": d.failed})).collect();
         let all = json!({"when": p.when, "full": p.full, "count": p.count, "days": days, "tools": p.tools, "path": p.path, "settings": p.settings.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(), "skills": p.raw_rows()});
-        sys::write_whole(&self.file(), &all.to_string())
+        sys::write_whole(self.s, &self.file(), &all.to_string())
     }
 
-    pub fn lock(&self) -> io::Result<Option<fs::File>> {
-        sys::lock(&self.dir.join("lock"))
+    pub fn lock(&self) -> io::Result<Option<Box<dyn Any + Send>>> {
+        self.s.lock(&self.dir.join("lock"))
     }
 
     pub fn begin(&self) -> io::Result<()> {
-        let me = std::process::id().cast_signed();
-        fs::write(self.running(), format!("{me} {}", sys::began(me).unwrap_or(0)))
+        let me = self.s.me();
+        self.s.write(&self.running(), &format!("{me} {}", self.s.began(me).unwrap_or(0)), None)
     }
 
     pub fn end(&self) {
-        let _ = fs::remove_file(self.running());
+        let _ = self.s.remove(&self.running());
     }
 
     /// Puts back what an earlier run left behind, when none is busy now. So a new terminal is enough, and nobody has to
     /// wait for the next run.
     pub fn look(&self) -> Option<Left> {
-        let note = fs::read_to_string(self.running()).ok();
-        if note.is_none() && !any_open(&self.dir) {
+        let note = self.s.text(&self.running()).ok();
+        if note.is_none() && !any_open(self.s, &self.dir) {
             return None;
         }
         let (cut_off, note) = (note.is_some(), note.unwrap_or_default());
         let lives = note
             .split_once(' ')
-            .is_some_and(|(pid, then)| pid.parse().ok().and_then(sys::began).is_some_and(|began| began.to_string() == then));
+            .is_some_and(|(pid, then)| pid.parse().ok().and_then(|pid| self.s.began(pid)).is_some_and(|began| began.to_string() == then));
         // A tool that was just being started when its run was killed holds the lock until it has noted its number.
         let tries = if lives { 1 } else { 400 };
         for _ in 0..tries {
             if let Ok(Some(_lock)) = self.lock() {
-                return Some(Left { cut_off, stuck: recover(&self.dir) });
+                return Some(Left { cut_off, stuck: recover(self.s, &self.dir) });
             }
-            std::thread::sleep(Duration::from_millis(5));
+            self.s.sleep(Duration::from_millis(5));
         }
         None
     }
