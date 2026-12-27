@@ -118,11 +118,11 @@ The program on a computer made of data: one skill of each of the six kinds, eigh
 What was last compared with the model, line by line. If one has changed since, compare it again, run `./check --fresh` and `tests/planted`, and only then move the commit.
 
 ```bash
-git diff --stat COMMIT -- src/keep.rs src/ask.rs src/run.rs src/board.rs src/sys src/tools
+git diff --stat 79c1ad1 -- src/keep.rs src/ask.rs src/run.rs src/board.rs src/sys src/tools
 ```
 
 | Covered | Compared at |
 | --- | --- |
-| all of `keep.rs` and `ask.rs`; `lock`, `run`, `end_group` in `sys/mac.rs`; `update` and `lanes` in `run.rs`; `finish` in `board.rs`; `cut_off` in `state.rs`; `tools/*.rs` | COMMIT |
+| all of `keep.rs` and `ask.rs`; `lock`, `run`, `end_group` in `sys/mac.rs`; `update` and `lanes` in `run.rs`; `finish` in `board.rs`; `cut_off` in `state.rs`; `tools/*.rs` | 79c1ad1 |
 
 Not covered: finding the skills, the words of the answer (`verify-skills-update`), and the real tools themselves.

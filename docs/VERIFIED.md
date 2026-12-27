@@ -1,6 +1,6 @@
 # What was checked, and what was not
 
-Checked on 27 December 2026 at commit `{{COMMIT}}`, with Rust 1.98.1 on macOS 27.4 (arm64). Everything ran in throwaway homes with
+Checked on 27 December 2026 at commit `79c1ad1`, with Rust 1.98.1 on macOS 27.4 (arm64). Everything ran in throwaway homes with
 stand-ins for `claude`, `codex`, `gemini`, `gh`, `pnpm`, `npx` and `launchctl`, and without network. `git` was the real one
 in the tests of the finished program, with its sources on the same disk.
 
@@ -112,7 +112,23 @@ the answers that these tests replace.
 
 ## How long the tests take
 
-{{TIMES}}
+Each was timed once with `./check`, on a Mac that other work kept 74 to 87% busy, so on a calm one it takes less. The time
+in the queue of that Mac isn't counted.
+
+| | Before | Now |
+| --- | --- | --- |
+| Everything again, nothing changed | 291 s, without one part | 0.03 s |
+| One line changed in `src/keep.rs` | Not timed | 15 s |
+| From nothing: build, all tests, all features | 312 s, without that part | 100 s |
+
+- **Before** is the sum of the parts at commit `3fb9d67`. Without that part: taking 20 guards out of the real program did not
+  end in the time it had. `tests/planted` replaces it, and isn't in `./check` either.
+- **0.03 s** is one comparison of all files with those of the last run that passed, which `mission once` on that Mac remembers.
+  Without `mission` everything runs.
+- **15 s** are building the tests, clippy, 88 tests in one process (5 s) and ten with real processes (4 s). The model and the
+  comparison with the real disk don't read that file, so they don't run.
+- **100 s** can't get much shorter: the model tries every order (19 s), 15 features are driven in a real terminal, and the rest
+  is mostly the compiler.
 
 ## Numbers
 
@@ -125,8 +141,9 @@ the answers that these tests replace.
 | Memory of the program itself | 43.2 MB (42.2–44.2) | 3.6 MB (3.6–3.6) | 12× |
 | Installed, with the Node it needs | 80.4 MB | 0.87 MB | 92× |
 | Installed, without Node | 0.015 MB | 0.87 MB | 60 times more |
-| Lines of code | 302 | 3,825 | 13 times more |
+| Lines of code | 302 | 4,068 | 13 times more |
 
+The times and the memory were taken at commit `3fb9d67`, before the last seven faults were mended.
 [BUDGET.md](BUDGET.md) says what limits each.
 
 ## How the stand-ins were made

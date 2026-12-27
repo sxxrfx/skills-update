@@ -12,10 +12,10 @@ The goal was a tenth of the old one. Old and new were timed in turn by `tools/me
 | Memory of the program itself | 43.2 MB (42.2–44.2) | 3.6 MB (3.6–3.6) | 12× |
 | Installed, with the Node it needs | 80.4 MB | 0.87 MB | 92× |
 | Installed, without Node | 0.015 MB | 0.87 MB | 60 times more |
-| Lines of code | 302 | 3,825 | 13 times more |
+| Lines of code | 302 | 4,068 | 13 times more |
 
 Runs of each: 15 for the start, 5 with slow tools, 7 for the others. The processor was 51 to 71% idle before and after each
-scene.
+scene. All of this was at commit `3fb9d67`; the size and the lines are of today.
 
 ## What sets the time
 
@@ -33,14 +33,14 @@ scene.
 
 - **The program itself.** The old one was a script of 14.6 KB, and a program that needs no Node can't be that small. With the
   Node it needed, the old one took 80.4 MB.
-- **Lines of code.** 302 before, 3,825 now. The old one took each tool's word for it and kept nothing safe. What the new
+- **Lines of code.** 302 before, 4,068 now. The old one took each tool's word for it and kept nothing safe. What the new
   ones are for:
 
 | Lines | For |
 | --- | --- |
-| 1,086 | The promise: copies, notes, putting back, time limits, locks, and what is asked of the system |
-| 1,084 | The six kinds of skills, and a proof from the disk for each |
-| 1,189 | The answer, its JSON, the plain reasons, and the commands |
-| 466 | What it remembers, and the daily run |
+| 1,299 | The promise: copies, notes, putting back, time limits, locks, and what is asked of the system |
+| 1,107 | The six kinds of skills, and a proof from the disk for each |
+| 1,205 | The answer, its JSON, the plain reasons, and the commands |
+| 457 | What it remembers, and the daily run |
 
 Every part has a guard or a feature that fails without it: see [VERIFIED.md](VERIFIED.md).
