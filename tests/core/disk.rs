@@ -365,6 +365,13 @@ impl Disk {
                     return no(ErrorKind::PermissionDenied);
                 }
                 let (a, b) = (a.place, b.place);
+                // Through a link, two names can be one place, or one of them can lie in the other.
+                if a == b {
+                    return Ok(());
+                }
+                if a.starts_with(&b) || b.starts_with(&a) {
+                    return no(ErrorKind::InvalidInput);
+                }
                 let (x, y) = (self.take(&a), self.take(&b));
                 self.insert(&a, y);
                 self.insert(&b, x);

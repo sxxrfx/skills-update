@@ -18,6 +18,8 @@ concurrency:
 jobs:
   tests:
     strategy:
+      # Each system says what it has to say.
+      fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
@@ -36,4 +38,4 @@ jobs:
             target
           key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
       - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --no-self-update
-      - run: cargo test --locked -- --test-threads 4
+      - run: cargo test --locked --no-fail-fast -- --test-threads 4

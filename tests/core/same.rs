@@ -158,7 +158,11 @@ fn the_disk_made_of_data_does_what_the_real_one_does() {
         c.make_dirs(&made_up.root).unwrap();
         let mut did = String::new();
         for n in 0..40 {
-            let (what, a, b) = (dice.roll(if locks { 15 } else { 14 }), NAMES[dice.roll(10)], NAMES[dice.roll(10)]);
+            // The same steps on every system, so that what fails on one can be tried on another.
+            let (what, a, b) = (dice.roll(15), NAMES[dice.roll(10)], NAMES[dice.roll(10)]);
+            if what == 14 && !locks {
+                continue;
+            }
             // Nothing in the program puts a folder into itself.
             if (5..=9).contains(&what) && (a.starts_with(b) || b.starts_with(a)) {
                 continue;
