@@ -1,75 +1,90 @@
 # skills-update
 
-One command that updates the agent skills and plugins on your machine, for every coding
-agent you have installed, and can run itself every day.
+One command that updates the skills and plugins of every coding agent on your computer, and says in one screen what
+changed and what failed.
 
-```
-$ skills-update
-skills-update 2026-11-17T05:31:23.919Z
-✓ Claude Code marketplaces: refreshed
-✓ Claude Code plugin beautiful-rust@beautiful-rust (user): 1.6.0
-– Codex marketplaces: none configured
-– skills CLI: no tracked global skills
-✓ gh skill: all up to date
+![A run with two failures and three updates, in a dark and a light terminal](docs/answer.png)
 
-Agents: Claude Code, Codex, OpenCode, Shared
-0 updated, 3 current, 2 skipped, 0 failed
-```
+What failed comes first, with the command that repairs it. Then what changed. The rest is only counted. Color is never
+needed to read it, and `NO_COLOR` or a pipe leaves it out.
+
+## What it promises
+
+- **One broken tool never stops the others.** Every tool runs beside the others, with a time limit.
+- **No skill is left half updated.** What a tool may change is copied first. If the tool fails, hangs or is killed, the
+  old version is put back. If the whole computer goes down, the next look or run does it.
+- **It never says fine about something that failed or was not tried.** It looks at the disk, not only at what the tool
+  says.
+- **Skills you edited stay as they are.** For what tells it that you did, see the table.
+
+[docs/VERIFIED.md](docs/VERIFIED.md) says how each of these was checked, and what was not.
 
 ## What it updates
 
-Agents that aren't installed are skipped.
+| What | With | Your own edits |
+| --- | --- | --- |
+| Claude Code plugins | `claude plugin` | replaced by the next version |
+| Codex marketplaces | `codex plugin marketplace` | replaced |
+| Gemini CLI extensions | `gemini extensions` | replaced |
+| Skills that are git clones | `git` | kept, the skill is skipped |
+| Skills from `gh skill install` | `gh skill` | kept after the first run, the skill is skipped |
+| Skills from the [`skills`](https://github.com/vercel-labs/skills) program | `pnpm dlx` or `npx` | kept after the first run, the skill is skipped |
 
-| Agent | What gets updated |
-|---|---|
-| Claude Code | plugin marketplaces and every installed plugin (`claude plugin update`) |
-| Codex | Git plugin marketplaces (`codex plugin marketplace upgrade`) |
-| Gemini CLI | extensions (`gemini extensions update --all`) |
-| All agents | skill folders that are git clones, in `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/skills`, `~/.config/opencode/skills`, `~/.config/opencode/skill`, `~/.cursor/skills`, `~/.copilot/skills`, `~/.codeium/windsurf/skills`, `~/.gemini/antigravity/skills` and `~/.agents/skills` |
-| All agents | skills installed with the [`skills`](https://github.com/vercel-labs/skills) CLI (`skills update -g`, run through `pnpm dlx`) |
-| All agents | skills installed with `gh skill install` (`gh skill update --all`) |
-
-It never discards your work:
-
-- A git-cloned skill with local changes is skipped, and pulls are fast-forward only.
-- A Claude Code plugin whose update would run a marketplace-declared command is skipped,
-  so you can review that command by hand.
-- Skills you wrote yourself have no upstream and are left alone.
-- claude.ai-synced skills (`~/.claude/skills/synced`) are managed by claude.ai.
-
-Updated plugins take effect after you restart the agent.
+It looks in the skill folders of Claude Code, Codex, Gemini CLI, OpenCode, Cursor, GitHub Copilot, Windsurf and
+Antigravity, and in `~/.agents/skills`. Agents that are not installed are left out. So are the plugins that are built into
+Claude Code, which come with Claude Code itself. Skills you wrote yourself have no source and are not touched.
 
 ## Install
 
-Needs Node 18 or later. `pnpm` and `gh` are optional; their steps are skipped without them.
+It needs [Rust](https://rustup.rs) to build and nothing else to run.
 
 ```bash
-git clone git@github.com:sxxrfx/skills-update.git
-ln -s "$PWD/skills-update/bin/skills-update" ~/.local/bin/skills-update
+git clone https://github.com/sxxrfx/skills-update.git
+cd skills-update
+cargo build --release
+cp target/release/skills-update ~/.local/bin/
 ```
 
-## Usage
+If you have the version before this one, [docs/TRY-IT.md](docs/TRY-IT.md) says how to switch.
+
+## Use
 
 ```
-skills-update                      # update everything now
-skills-update auto on              # run daily at 10:00 (macOS launchd)
-skills-update auto on --at 08:30   # pick the time
-skills-update auto off             # remove the schedule
-skills-update auto status          # whether it's on, and the last run's result
-skills-update log                  # full log of scheduled runs
+skills-update              update everything
+skills-update NAME         update one, or more than one
+skills-update last         see the last run again
+skills-update show NAME    what changed, or the whole error
+skills-update all          every skill and its version
+skills-update daily 10:00  run by itself every day
+skills-update daily off    only when you ask
+skills-update nudge        one line, and only if something needs you
+--json                     after any of these: the answer for a program
 ```
 
-The schedule is a launch agent at `~/Library/LaunchAgents/local.skills-update.plist`, and
-scheduled runs log to `~/Library/Logs/skills-update.log`. On Linux, schedule
-`skills-update` with cron instead.
+It ends with 0 when all is well, 1 when something failed, and 2 when it did not understand you.
 
-## Adding an agent
+**Every day.** `skills-update daily 10:00` makes a launch agent that starts this program and nothing else, so an update of
+Node or anything else can't break it. Put `skills-update nudge` in your `~/.zshrc`, and a new terminal tells you in one
+line when a skill needs you or the daily run has stopped. Otherwise it says nothing. Without launchd it prints a line for
+`crontab -e`.
 
-Agents are listed in the `AGENTS` table at the top of
-[`bin/skills-update`](bin/skills-update): a name, the CLI to look for, its skill folders
-relative to your home directory, and an optional `update` function for the agent's own
-plugin manager.
+**For an agent.** `skills-update --json` gives `failed` with `why`, `fix` and `needsYou`, `updated` with `from` and `to`,
+and `skipped`, `notChecked` and `unchanged`.
 
-## License
+Its notes are in `~/.local/state/skills-update`.
+
+## Work on it
+
+```bash
+./check                                           # all that has to be true, the quickest first; no network
+tests/planted                                     # 63 faults planted in a copy, which the tests have to notice
+.claude/skills/verify-skills-update/drive run     # every feature in a terminal of its own, with pictures
+tools/measure.py                                  # old and new in turn
+```
+
+Set `SKILLS_UPDATE_PATH` and `HOME` when you try it by hand, or it updates your real skills.
+`.claude/skills/verify-skills-update/drive launch` makes a home to play in.
+
+[docs/DECISIONS.md](docs/DECISIONS.md) has the reasons, [docs/BUDGET.md](docs/BUDGET.md) the numbers.
 
 MIT

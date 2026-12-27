@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Plants faults in a copy of the program, one at a time, and runs the tests, which have to notice each of them.
+
+  planted            all of them, after the program without a fault has passed
+  planted NAME...    only these
+
+All faults are built into one copy, and the variable PLANTED switches one on. The ones under "guards" are the guards of
+.claude/skills/verify-never-half/NeverHalf.tla under the same names."""
+import concurrent.futures, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+KEEP, ASK, RUN, BOARD, STATE, APP, ANSWER, WHY, DAILY, MAC = ("src/%s.rs" % n for n in "keep ask run board state app answer why daily sys/mac".split())
+CLAUDE, CODEX, GEMINI, CLONES, PACKED, TOOLS = ("src/tools/%s.rs" % n for n in "claude codex gemini clones packed mod".split())
+# NAME: file, what is there, what is there with the fault. FAULT is true when this one is switched on. More than one
+# change follows as another three.
+FAULTS = {
+    "guards": {
+        "CopyFirst": (KEEP, "if k.mark.is_some() {\n            s.copy(", "if k.mark.is_some() && !FAULT {\n            s.copy("),
+        "NoteAfterCopies": (KEEP, 'let new = dir.with_extension("new");', 'let new = if FAULT { dir.clone() } else { dir.with_extension("new") };'),
+        "Lock": (MAC, "WouldBlock => Ok(None),", "WouldBlock => Ok(if FAULT { Some(Box::new(f)) } else { None }),"),
+        "RecoverFirst": (KEEP, "    let (open, closed): (Vec<PathBuf>, Vec<PathBuf>)", '    if FAULT {\n        let _ = s.remove(&state.join("open")).and_then(|()| s.make_dirs(&state.join("open")));\n        return vec![];\n    }\n    let (open, closed): (Vec<PathBuf>, Vec<PathBuf>)'),
+        "EndLeftover": (KEEP, "match end_leftover(s, &dir).and_then(", "match (if FAULT { Ok(()) } else { end_leftover(s, &dir) }).and_then("),
+        "NumberBeforeStart": (MAC, "for note in &notes {", "for note in notes.iter().filter(|_| !planted) {",
+                              MAC, "        unsafe {\n            command.pre_exec(", "        let planted = FAULT;\n        unsafe {\n            command.pre_exec(",
+                              MAC, "let group = child.id().cast_signed();", 'let group = child.id().cast_signed();\n        for n in call.notes.iter().filter(|_| planted) {\n            fs::write(n, format!("{group} {}", began(group).unwrap_or(0)))?;\n        }'),
+        "EndHelpers": (MAC, "if self.group_lives(group) && !self.end_group(group) {", "if !FAULT && self.group_lives(group) && !self.end_group(group) {"),
+        "TimeLimit": (MAC, "start.elapsed() > call.limit", "start.elapsed() > call.limit * if FAULT { 1000 } else { 1 }"),
+        "JudgeByDisk": (CLAUDE, '!changed && said["updateOutcome"] == "updated"', '!FAULT && !changed && said["updateOutcome"] == "updated"'),
+        "FillHoles": (CLAUDE, "let gaps = damaged(&row, changed);", "let gaps = if FAULT { vec![] } else { damaged(&row, changed) };"),
+        "AskSourceFirst": (CLAUDE, "let good = json_in(", "let good = FAULT || json_in("),
+        "UntriedIsFailed": (BOARD, "i.state = State::Failed(Why::later(NOT_REACHED))", "i.state = if FAULT { State::Unchanged } else { State::Failed(Why::later(NOT_REACHED)) }"),
+        "EditsSeenInCopy": (PACKED, "    has_more(&memo(c.s(), before", "    !FAULT && has_more(&memo(c.s(), before"),
+        "KeepEdits": (KEEP, "if sys::mark(self.s, &k.copy).ok() == k.mark {", "if FAULT || sys::mark(self.s, &k.copy).ok() == k.mark {"),
+        "LookBeforePutBack": (KEEP, "_ if self.in_place(s) => Ok(()),", "_ if !FAULT && self.in_place(s) => Ok(()),"),
+        "PutListBack": (KEEP, "(Kind::Entry, _) => self.put_entry_back(s),", "(Kind::Entry, _) if FAULT => Ok(()),\n            (Kind::Entry, _) => self.put_entry_back(s),"),
+        "KeepWhatIsStuck": (KEEP, "let behind = self.behind.take();", "let behind = if FAULT { vec![] } else { self.behind.take() };"),
+        "RenameBeforeDelete": (KEEP, 'let old = dir.with_extension("old");', 'if FAULT {\n        s.list(dir)?.iter().filter(|p| !p.ends_with(NOTE)).try_for_each(|p| s.remove(p))?;\n        return clear(s, dir);\n    }\n    let old = dir.with_extension("old");'),
+        # The model has one skill and no locked files, so these are only here.
+        "EveryJobKnows": (ASK, "jobs.iter().map(", "jobs.iter().take(if FAULT { 1 } else { usize::MAX }).map("),
+        "OnlyWhatCanBeEmptied": (PACKED, "} else if !folders.iter().all(|d| can_empty(s, d)) {", "} else if !FAULT && !folders.iter().all(|d| can_empty(s, d)) {"),
+        "MarketKnowsItsTool": (CLAUDE, 'c.asker.ask("claude", &args, c.home(), &[&job])', 'c.asker.ask("claude", &args, c.home(), &[&job][usize::from(FAULT)..])'),
+        "CopyWhatCannotMove": (KEEP, "moved.or_else(|e| if s.may_change(above)", "moved.or_else(|e| if !FAULT && s.may_change(above)"),
+        "LastLook": (PACKED, "&& (0..p.folders.len()).all(|i| job.untouched(i))", "&& (FAULT || (0..p.folders.len()).all(|i| job.untouched(i)))"),
+        "ClearHalfCopies": (KEEP, "                let _ = clear(s, &new);", "                let _ = if FAULT { Ok(()) } else { clear(s, &new) };"),
+        "CloneKeepsLinks": (MAC, "b.as_ptr(), NOFOLLOW)", "b.as_ptr(), if FAULT { 0 } else { NOFOLLOW })"),
+        "UnlockToRemove": (MAC, "unlock(path).and_then(|()| gone())", "(if FAULT { Ok(()) } else { unlock(path) }).and_then(|()| gone())"),
+    },
+    "everything": {
+        "OneLaneStopsAll": (RUN, "let whole = catch_unwind(AssertUnwindSafe(work)).is_ok();", "let whole = if FAULT { work(); true } else { catch_unwind(AssertUnwindSafe(work)).is_ok() };"),
+        "UpgradedIsUpdated": (CODEX, "} else if after == before {", "} else if after == before && !FAULT {"),
+        "GeminiSaysFine": (GEMINI, "} else if let Some(line) = bad {", "} else if let Some(line) = bad.filter(|_| !FAULT) {"),
+        "SilenceIsFine": (PACKED, "} else if spoke && !planned(i)", "} else if (spoke || FAULT) && !planned(i)"),
+        "WhatNeedsYouIsLast": (APP, "let rows = &[needy, others].concat()[..];", "let rows = &(if FAULT { [others, needy] } else { [needy, others] }).concat()[..];"),
+    },
+    "by-name": {
+        "NameMeansAll": (TOOLS, "self.wanted.is_empty() || ", "FAULT || self.wanted.is_empty() || "),
+        "OthersForgotten": (STATE, "if run.named {\n            // Everything", "if run.named && !FAULT {\n            // Everything"),
+        "NoHelpWithNames": (APP, "(1..=2).contains(far) &&", "!FAULT && (1..=2).contains(far) &&"),
+    },
+    "last": {
+        "NewsIsLost": (STATE, "(State::Unchanged | State::NotTried, Some(p), _) =>", "(State::Unchanged | State::NotTried, Some(p), _) if !FAULT =>"),
+        "SeenBeforeShown": (STATE, "seen: !run.daily,", "seen: FAULT || !run.daily,"),
+    },
+    "show": {
+        "DiffIsReversed": (TOOLS, "s.diff(old, new)", "if FAULT { s.diff(new, old) } else { s.diff(old, new) }"),
+        "ErrorIsCut": (TOOLS, "said.len().saturating_sub(12)", "said.len().saturating_sub(if FAULT { 0 } else { 12 })"),
+    },
+    "all": {
+        "FailedLooksFine": (ANSWER, "                State::Failed(why) if room > 20 =>", "                State::Failed(_) if FAULT => String::new(),\n                State::Failed(why) if room > 20 =>"),
+    },
+    "daily": {
+        "WrongMinute": (DAILY, "        at.0,\n        at.1,", "        at.0,\n        if FAULT { 0 } else { at.1 },"),
+        "OldTimeIsLost": (DAILY, "Some(old) => sys::write_whole(s, &file, &old)", "Some(_) if FAULT => Ok(()),\n            Some(old) => sys::write_whole(s, &file, &old)"),
+        "TerminalIsForgotten": (RUN, "let settings = if daily {", "let settings = if daily && !FAULT {"),
+        "BothJobsRun": (DAILY, "on.then(|| format!(", "(on && !FAULT).then(|| format!("),
+    },
+    "nudge": {
+        "SpeaksTooSoon": (STATE, "self.days >= 3 &&", "self.days >= if FAULT { 1 } else { 3 } &&"),
+        "StoppedInSilence": (DAILY, "(full > 0 && days >= 2)", "(full > 0 && days >= 2 && !FAULT)"),
+    },
+    "your-edits": {
+        "EditIsForgotten": (PACKED, "i.memo = if edited { past }", "i.memo = if edited && !FAULT { past }"),
+        "CommitIsLost": (CLONES, "if theirs && !pulled.good()", "if (theirs || FAULT) && !pulled.good()"),
+        "LinkIsFollowed": (PACKED, "if links.iter().any(", "if !FAULT && links.iter().any("),
+    },
+    "two-runs": {
+        "SecondRunsAgain": (APP, "if !(waited && names.is_empty() && self.past.count > before) {", "if FAULT || !(waited && names.is_empty() && self.past.count > before) {"),
+        "NoteStaysBehind": (APP, "            self.store.end();\n            if !daily {", "            if !FAULT {\n                self.store.end();\n            }\n            if !daily {"),
+    },
+    "stop": {
+        "StoppedIsFailed": (BOARD, "State::Failed(why) if stopped &&", "State::Failed(why) if !FAULT && stopped &&"),
+        "StopsAsIfDone": (APP, "            return Err(STOPPED);", "            return Err(if FAULT { FINE } else { STOPPED });"),
+    },
+    "cut-off": {
+        "CutOffIsNotSaid": (STATE, "return Some(Left { cut_off, stuck:", "return Some(Left { cut_off: cut_off && !FAULT, stuck:"),
+        "LockInTheCopy": (CLONES, 'let _ = c.s().remove(&job.copy(0).join(".git/index.lock"));', 'let _ = if FAULT { Ok(()) } else { c.s().remove(&job.copy(0).join(".git/index.lock")) };'),
+    },
+    "offline": {
+        "OfflineIsYourFault": (WHY, "return Why { offline: true,", "return Why { offline: !FAULT,"),
+    },
+    "looks": {
+        "ColourInAPipe": (ANSWER, "let color = if !tty ||", "let color = if (!tty && !FAULT) ||"),
+        "NoColorIsIgnored": (ANSWER, 'env("NO_COLOR").is_some_and(|v| !v.is_empty())', 'env("NO_COLOR").is_some_and(|v| !v.is_empty() && !FAULT)'),
+        "WideLettersCountOnce": (ANSWER, "text.chars().map(columns).sum()", "if FAULT { text.chars().count() } else { text.chars().map(columns).sum() }"),
+        "NamesSteerTheTerminal": (BOARD, "name: plain(&name.into()),", "name: if FAULT { name.into() } else { plain(&name.into()) },"),
+    },
+    "help": {
+        "CommandIsMissing": (ANSWER, "HELP.iter().map(|(command, what)| pair(p, command, what, 27)).collect()", "HELP.iter().skip(usize::from(FAULT)).map(|(command, what)| pair(p, command, what, 27)).collect()"),
+    },
+    "json": {
+        "EndsAsIfFine": (APP, "matches!(r.state, board::State::Failed(_))) { FAILED }", "matches!(r.state, board::State::Failed(_))) { if FAULT { FINE } else { FAILED } }"),
+        "StuckIsNotSaid": (ANSWER, 'out["notPutBack"] = stuck_json(left);', 'out["notPutBack"] = if FAULT { json!([]) } else { stuck_json(left) };'),
+        "UnchangedIsNotCounted": (ANSWER, 'json!(out["unchanged"].as_u64().unwrap_or(0) + 1)', 'json!(out["unchanged"].as_u64().unwrap_or(0) + u64::from(!FAULT))'),
+    },
+}
+SWITCH = '''
+/// Whether this fault is switched on. Only in the copy that tests/planted makes.
+pub fn fault(name: &str) -> bool {
+    static ON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var("PLANTED").unwrap_or_default()) == name
+}
+'''
+children = set()
+
+
+def run(args, limit, **more):
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True, **more)
+    children.add(p)
+    try:
+        return p.communicate(timeout=limit)[0], p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        return p.communicate()[0] + "\nIT DID NOT END", -9
+    finally:
+        children.discard(p)
+
+
+def plant(base):
+    """A copy with every fault in it, all switched off."""
+    for f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "src", "tests", "examples", "target/debug"):
+        if (ROOT / f).exists():
+            (base / f).parent.mkdir(parents=True, exist_ok=True)
+            # On a Mac the copy shares its blocks with the original.
+            subprocess.run(["cp", "-Rcp" if sys.platform == "darwin" else "-Rp", ROOT / f, base / f], check=True)
+    for name, changes in [(n, c) for group in FAULTS.values() for n, c in group.items()]:
+        for file, old, new in zip(*[iter(changes)] * 3):
+            text = (base / file).read_text()
+            # An earlier fault may have changed the same line.
+            if text.count(old) != 1:
+                sys.exit(f"{name}: its line is there {text.count(old)} times in {file}; correct it in tests/planted")
+            (base / file).write_text(text.replace(old, new.replace("FAULT", f'crate::fault("{name}")')))
+    (base / "src/main.rs").open("a").write(SWITCH)
+    for f in (base / "tests").rglob("*.rs"):
+        f.touch()
+
+
+def main():
+    known = {n: group for group, all in FAULTS.items() for n in all}
+    wanted = sys.argv[1:] or list(known)
+    if unknown := [n for n in wanted if n not in known]:
+        sys.exit(f"no fault is called {unknown[0]}; there are {', '.join(known)}")
+    base = pathlib.Path(tempfile.mkdtemp(prefix="skills-update-planted-")).resolve()
+    env = {**os.environ, "CARGO_TARGET_DIR": str(base / "target"), "RUSTC_BOOTSTRAP": "1", "TMPDIR": str(base / "tmp")}
+    sets = [("core", ["--bin", "skills-update"]), ("real", ["--test", "real"])]
+    try:
+        (base / "tmp").mkdir()
+        plant(base)
+        env.pop("RUSTC_BOOTSTRAP")
+        build = ["cargo", "build", "-q", "-j4", "--profile", "test", "--example", "stand_in"]
+        out, code = run(build, 300, cwd=base, env=env)
+        if not code:
+            out, code = run(["cargo", "test", "-q", "-j4", "--no-run", *[w for _, what in sets for w in what]], 300, cwd=base, env=env)
+        env["RUSTC_BOOTSTRAP"] = "1"
+        if code:
+            sys.exit("the copy does not build:\n" + out[-4000:])
+        newest = lambda start: max((base / "target/debug/deps").glob(start + "-*[0-9a-f]"), key=lambda f: f.stat().st_mtime)
+        programs = [(name, newest("skills_update" if name == "core" else name)) for name, _ in sets]
+
+        def tried(name):
+            began, all_ran = time.time(), 0
+            for which, program in programs:
+                args = [program, "-Zunstable-options", "--test-threads", "2"] + (["--fail-fast"] if name else [])
+                out, code = run(args, 60 if name else 200, cwd=base, env={**env, "PLANTED": name or ""})
+                failed = sorted(set(re.findall(r"^    ((?:\w+::)*\w+)$", out, re.M)))
+                all_ran += sum(int(n) for n in re.findall(r"(\d+) passed", out))
+                if code:
+                    what = failed[0].split("::")[-1] if failed else "it did not end" if "IT DID NOT END" in out else out[-300:]
+                    return name, True, f"{which}: {what}", time.time() - began
+            return name, False, f"{all_ran} tests pass", time.time() - began
+
+        _, bad, what, took = tried(None)
+        print(f"{'without a fault':24} {'FAILS ' if bad else ''}{what}  ({took:.1f} s)", flush=True)
+        if bad:
+            sys.exit(1)
+        with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("AT_ONCE", "3"))) as pool:
+            for name, noticed, what, took in pool.map(tried, wanted):
+                print(f"{known[name]:11} {name:22} {'noticed by ' if noticed else 'NOT NOTICED, '}{what}  ({took:.1f} s)", flush=True)
+                bad |= not noticed
+        sys.exit(int(bad))
+    finally:
+        for p in list(children):
+            os.killpg(p.pid, signal.SIGKILL)
+        # Stand-ins have sessions of their own, so they can outlive a test that was ended. Tests also lock some folders.
+        subprocess.run(["pkill", "-9", "-f", str(base)])
+        if sys.platform == "darwin":
+            subprocess.run(["chflags", "-R", "nouchg", base])
+        subprocess.run(["chmod", "-R", "u+rwX", base])
+        shutil.rmtree(base, ignore_errors=True)
+
+
+main()

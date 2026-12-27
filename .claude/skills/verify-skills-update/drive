@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Drives skills-update in throwaway homes, with stand-ins for every tool. The files in features/ are the script.
+
+  drive doctor             whether it is worth driving
+  drive run [FEATURE...]   every feature, or these; answers and pictures land in target/evidence/FEATURE
+  drive launch [SCENE]     makes a home to try things in by hand, and says how
+  drive clean              removes the evidence and homes that were left behind
+
+BIN names another program to drive."""
+import concurrent.futures, fcntl, html, json, os, pathlib, pty, re, select, shlex, shutil, signal, struct, subprocess, sys, tempfile, termios, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+BIN = pathlib.Path(os.environ.get("BIN", ROOT / "target/release/skills-update")).resolve()
+STAND_IN = ROOT / "target/debug/examples/stand_in"
+EVIDENCE = ROOT / "target/evidence"
+PREFIX = "skills-update-drive-"
+DARK, LIGHT = ("#07080b", "#f5f6f8"), ("#ffffff", "#0b0d12")
+CELL = re.compile(r"\x1b\[([0-9;]*)([A-Za-z])|([^\x1b])", re.S)
+
+
+class Screen:
+    """What a terminal shows after these bytes. The program only ever rewrites the line it is on."""
+
+    def __init__(self, text, cols=88):
+        self.cols, self.lines, col, style = cols, [[]], 0, ""
+        for codes, letter, char in CELL.findall(text):
+            line = self.lines[-1]
+            if letter == "K":
+                del line[col:]
+            elif letter == "m":
+                style = "" if codes in ("", "0") else codes
+            elif char == "\n":
+                self.lines.append([])
+            elif char == "\r":
+                col = 0
+            elif char:
+                line[col:col + 1] = [(char, style)]
+                col += 1
+            if char == "\n":
+                col = 0
+
+    def text(self):
+        return "\n".join("".join(c for c, _ in line).rstrip() for line in self.lines).strip("\n") + "\n"
+
+    def html(self):
+        out = ""
+        for line in self.lines:
+            for at, (char, style) in enumerate(line):
+                # A terminal goes on in the next line when a line is full.
+                out += "\n" if at and at % self.cols == 0 else ""
+                out += f'<span style="{css(style)}">{html.escape(char)}</span>' if style else html.escape(char)
+            out += "\n"
+        return out.strip("\n")
+
+
+def css(style):
+    out, codes = [], [int(c) for c in style.split(";") if c]
+    while codes:
+        c = codes.pop(0)
+        if c in (38, 48):
+            what = "color" if c == 38 else "background"
+            if codes.pop(0) == 2:
+                out.append(f"{what}:rgb({codes.pop(0)},{codes.pop(0)},{codes.pop(0)})")
+            else:
+                n = codes.pop(0)
+                rgb = [55 + 40 * v if v else 0 for v in ((n - 16) // 36, (n - 16) // 6 % 6, (n - 16) % 6)]
+                out.append(f"{what}:rgb({rgb[0]},{rgb[1]},{rgb[2]})")
+        else:
+            out.append({1: "font-weight:700", 2: "opacity:.62", 4: "text-decoration:underline;text-underline-offset:3px", 7: "color:var(--bg);background:var(--fg)"}.get(c, ""))
+    return ";".join(out)
+
+
+class World:
+    def __init__(self, scene):
+        self.dir = pathlib.Path(tempfile.mkdtemp(prefix=PREFIX)).resolve()
+        self.stand_in("make", scene)
+        self.home, self.live = self.dir / "home", None
+
+    def stand_in(self, action, *args):
+        done = subprocess.run([STAND_IN, action, self.dir, *args], capture_output=True, text=True, timeout=60)
+        if done.returncode:
+            raise AssertionError(done.stderr)
+        return done.stdout
+
+    def env(self, more):
+        # SKILLS_UPDATE_PATH is what keeps the real tools and the real launchd out of it.
+        return {"HOME": str(self.home), "STAND_IN": str(self.dir / "world"), "SKILLS_UPDATE_PATH": str(self.dir / "bin"), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8",
+                "TERM": "xterm-256color", "COLORTERM": "truecolor", "GIT_CONFIG_GLOBAL": "/dev/null", "SKILLS_UPDATE_LIMIT": "20", **more}
+
+
+class Program:
+    """The program in a terminal of its own, or at the start of a pipe."""
+
+    def __init__(self, world, args, env, pipe):
+        self.args, self.world, self.bytes, self.code = args, world, b"", None
+        cols = int(env.pop("COLS", "88"))
+        self.cols, self.piped = cols, pipe
+        if pipe:
+            self.p = subprocess.Popen([BIN, *args], env=world.env(env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=world.home)
+            self.fd = self.p.stdout.fileno()
+        else:
+            self.fd, far = pty.openpty()
+            fcntl.ioctl(far, termios.TIOCSWINSZ, struct.pack("HHHH", 40, cols, 0, 0))
+            self.p = subprocess.Popen([BIN, *args], env=world.env(env), stdin=far, stdout=far, stderr=far, cwd=world.home, start_new_session=True)
+            os.close(far)
+
+    @property
+    def out(self):
+        return self.bytes.decode(errors="ignore")
+
+    def read(self, until=None, limit=60):
+        began = time.time()
+        while until is None or until not in Screen(self.out).text():
+            if time.time() - began > limit:
+                self.p.kill()
+                raise AssertionError(f"no {until or 'end'} after {limit} s; the screen says:\n{Screen(self.out).text()}")
+            if select.select([self.fd], [], [], 0.05)[0]:
+                try:
+                    more = os.read(self.fd, 65536)
+                except OSError:
+                    more = b""
+                if not more:
+                    break
+                self.bytes += more
+        if until is None:
+            self.code = self.p.wait(20)
+        return Screen(self.out)
+
+
+def expect(want, raw, code, text):
+    """`exit N`, `has TEXT`, `no TEXT`, `lines N`, `first TEXT`, `is KEY VALUE` for JSON, and more in features/README.md."""
+    words, bad, exit_code = shlex.split(want), [], 0
+    while words:
+        word = words.pop(0)
+        if word == "exit":
+            exit_code = int(words.pop(0))
+        elif word == "has" and (t := words.pop(0)) not in text:
+            bad.append(f"has no {t!r}")
+        elif word == "no" and (t := words.pop(0)) in text:
+            bad.append(f"has {t!r}")
+        elif word == "first" and not text.startswith(t := words.pop(0)):
+            bad.append(f"does not start with {t!r}")
+        elif word == "lines" and (n := int(words.pop(0))) != len(text.splitlines()):
+            bad.append(f"has {len(text.splitlines())} lines, not {n}")
+        elif word == "widest" and (n := int(words.pop(0))) < (most := max(map(len, text.splitlines()))):
+            bad.append(f"is {most} wide, not {n}")
+        elif word == "plain" and "\x1b" in raw:
+            bad.append("has colors")
+        elif word == "nothing" and text.strip():
+            bad.append("says something")
+        elif word == "is":
+            key, value, at = words.pop(0), words.pop(0), json.loads(text)
+            for k in key.split("."):
+                at = len(at) if k == "length" else at[int(k)] if isinstance(at, list) else at[k]
+            if (at if isinstance(at, str) else json.dumps(at)) != value:
+                bad.append(f"{key} is {at}")
+    if code is not None and code != exit_code:
+        bad.append(f"ended with {code}, not {exit_code}")
+    return bad
+
+
+def step(state, line):
+    """Does one line of a feature file. Gives back what was said and the exit code."""
+    words = shlex.split(line)
+    env = {}
+    while "=" in words[0]:
+        k, v = words.pop(0).split("=", 1)
+        env[k] = v
+    verb, rest = words[0], words[1:]
+    world = state.get("world")
+    if verb == "make":
+        state["world"] = World(*(rest or ["usual"]))
+        state["worlds"].append(state["world"])
+    elif verb in ("add", "rule"):
+        world.stand_in(verb, *rest)
+    elif verb == "calm":
+        for f in ("rules", "unreachable"):
+            (world.dir / "world" / f).unlink(missing_ok=True)
+    elif verb == "offline":
+        for tool in ("claude plugin marketplace update", "codex plugin marketplace upgrade", "gemini", "gh", "pnpm", "git -C"):
+            world.stand_in("rule", f"{tool} => fail Could not resolve host: github.com")
+    elif verb == "remove-tool":
+        for t in rest:
+            (world.dir / "bin" / t).unlink()
+    elif verb == "edit":
+        (world.home / rest[0]).write_text("my own words\n")
+    elif verb == "days-ago":
+        f = world.home / ".local/state/skills-update/state.json"
+        s, days = json.loads(f.read_text()), int(rest[0])
+        for k in ("when", "full"):
+            s[k] -= days * 86400
+        for d in s["days"]:
+            d["day"] -= days
+        for r in s["skills"]:
+            r["at"] -= days * 86400
+        f.write_text(json.dumps(s))
+    elif verb == "old-daily-job":
+        f = world.home / "Library/LaunchAgents/local.skills-update.plist"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("<plist/>")
+        (world.dir / "world/scheduled").write_text("")
+    elif verb == "pause":
+        time.sleep(float(rest[0]))
+    elif verb == "disk":
+        text = world.stand_in("check")
+        return text, None
+    elif verb == "cat":
+        return (world.dir / "world/calls" if rest[0] == "world:calls" else world.home / rest[0]).read_text(), None
+    elif verb == "newer":
+        for name in rest:
+            newer(world, name)
+    elif verb == "forget-calls":
+        (world.dir / "world/calls").write_text("")
+    elif verb == "no-calls":
+        if text := (world.dir / "world/calls").read_text():
+            raise AssertionError(f"called {text}")
+    elif verb == "calls":
+        return "".join(l + "\n" for l in (world.dir / "world/calls").read_text().splitlines() if l.startswith(rest[0])), None
+    elif verb in ("until-half", "until-calls"):
+        half = lambda: json.loads(world.stand_in("check")).get(rest[0], "").startswith("BROKEN")
+        calls = world.dir / "world/calls"
+        there = half if verb == "until-half" else lambda: calls.exists() and rest[0] in calls.read_text()
+        for _ in range(600):
+            if there():
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"waited too long for {line}")
+    elif verb in ("skills-update", "start"):
+        pipe = rest[-2:] == ["|", "cat"]
+        if verb == "start":
+            rest = rest[1:]
+        p = Program(world, rest[:-2] if pipe else rest, env, pipe)
+        if verb == "start":
+            state["live"], state["shown"] = p, p
+            return "", None
+        screen = p.read()
+        state["shown"] = p
+        return (p.out if pipe else screen.text()), p.code
+    elif verb == "wait":
+        return state["live"].read(rest[0]).text(), None
+    elif verb == "press":
+        os.killpg(state["live"].p.pid, signal.SIGINT)
+    elif verb == "kill":
+        state["live"].p.kill()
+        state["live"].read()
+    elif verb == "end":
+        p = state["live"]
+        return p.read().text(), p.code
+    elif verb == "picture":
+        p = state["shown"]
+        state["pictures"].append((rest[0], " ".join(["skills-update", *p.args]), Screen(p.out, p.cols), p.cols))
+    else:
+        raise AssertionError(f"features do not know the word {verb}")
+    return "", None
+
+
+def feature(name):
+    out, text = EVIDENCE / name, (HERE / "features" / f"{name}.md").read_text()
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    state = {"worlds": [], "pictures": [], "shown": None}
+    steps, bad, log = 0, [], [f"{BIN} at commit {commit()}"]
+    try:
+        for line in (l.strip() for block in re.findall(r"```sh\n(.*?)```", text, re.S) for l in block.splitlines()):
+            if not line:
+                continue
+            command, _, want = line.partition("   # ")
+            steps += 1
+            try:
+                said, code = step(state, command.strip())
+                wrong = expect(want, state["shown"].out if state["shown"] else "", code, said)
+            except (AssertionError, KeyError, IndexError, ValueError, OSError, subprocess.SubprocessError) as e:
+                said, code, wrong = "", None, [f"{type(e).__name__}: {e}"]
+            log.append(f"$ {line}\n{said.rstrip()}" + (f"\n[ended with {code}]" if code is not None else "") + "".join(f"\nBAD: {w}" for w in wrong))
+            bad += [f"{line}\n      {w}\n" + "".join(f"        | {l}\n" for l in said.splitlines()[:14]) for w in wrong]
+        for w in state["worlds"]:
+            left = [f.name for f in (w.home / ".local/state/skills-update/open").glob("*")]
+            broken = {k: v for k, v in json.loads(w.stand_in("check")).items() if v.startswith("BROKEN")}
+            if left or broken:
+                bad.append(f"at the end: {left} {broken}")
+        steps += len(state["worlds"])
+        (out / "steps.txt").write_text("\n\n".join(log) + "\n")
+        pictures(out, state["pictures"])
+    finally:
+        for w in state["worlds"]:
+            shutil.rmtree(w.dir, ignore_errors=True)
+    return name, steps, bad
+
+
+def newer(world, name):
+    """A new version at the source of a skill that is already installed."""
+    short = name.split("/")[-1]
+    clone = world.dir / "world/origin" / short
+    places = [clone] if clone.exists() else [d for d in (world.dir / "world/newest").rglob(short) if d.is_dir()]
+    for f in places[0].rglob("*.md"):
+        f.write_text(re.sub(r"(?m)^Version .*", "Version newer", f.read_text()))
+    if clone.exists():
+        subprocess.run(["git", "-C", clone, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "newer"], check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
+
+
+def pictures(out, shots):
+    for name, command, screen, cols in shots:
+        rows, wide = len(screen.html().splitlines()) + 2, int(max(cols, 30) * 7.83) + 48
+        panes = "".join(f'<pre style="--bg:{bg};--fg:{fg}"><b>~ $</b> {html.escape(command)}\n\n{screen.html()}</pre>' for bg, fg in (DARK, LIGHT))
+        page = f"<!doctype html><meta charset=utf-8><style>body{{margin:0;display:flex;background:#888}}pre{{margin:0;flex:1;box-sizing:border-box;width:{wide}px;min-height:100vh;padding:20px 24px;background:var(--bg);color:var(--fg);font:13px/20px Menlo,monospace}}</style>{panes}"
+        (out / f"{name}.html").write_text(page)
+        if shutil.which("webshot"):
+            subprocess.run(["webshot", (out / f"{name}.html").as_uri(), out / f"{name}.png", f"{wide * 2}x{rows * 20 + 44}", "0.3"], capture_output=True, timeout=60)
+
+
+def commit():
+    return subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+
+
+def doctor():
+    ok = True
+    def say(good, text):
+        nonlocal ok
+        ok &= good
+        print(f"{'ok ' if good else 'BAD'} {text}")
+    newest = max(f.stat().st_mtime for f in (ROOT / "src").rglob("*.rs"))
+    say(BIN.exists(), f"the program is there: {BIN}   (cargo build --release)")
+    say("BIN" in os.environ or (BIN.exists() and BIN.stat().st_mtime > newest), "it was built after the last change to src/")
+    say(STAND_IN.exists() and STAND_IN.stat().st_mtime > (ROOT / "examples/stand_in.rs").stat().st_mtime, f"the stand-ins are there and fresh   (cargo build --example stand_in)")
+    if ok:
+        w = World("usual")
+        try:
+            before = json.loads(w.stand_in("check"))
+            p = Program(w, ["--json"], {}, True)
+            p.read()
+            calls = (w.dir / "world/calls").read_text().splitlines()
+            say(p.code == 1 and len(json.loads(p.out)["updated"]) == 3, "a run in a throwaway home gives an answer")
+            say(len(calls) > 8, f"every tool it called was a stand-in: {len(calls)} calls")
+            say(before != json.loads(w.stand_in("check")), "the judge of the disk sees what changed")
+        finally:
+            shutil.rmtree(w.dir, ignore_errors=True)
+    say(True, "webshot makes the pictures" if shutil.which("webshot") else "there is no webshot, so the pictures stay web pages")
+    return ok
+
+
+def main():
+    verb, rest = (sys.argv[1:2] or ["help"])[0], sys.argv[2:]
+    if verb == "doctor":
+        sys.exit(0 if doctor() else 1)
+    if verb == "launch":
+        w = World(*(rest or ["usual"]))
+        env = " ".join(f"{k}={shlex.quote(v)}" for k, v in w.env({}).items())
+        print(f"cd {w.home} && env -i {env} {BIN}\n\n{STAND_IN} check {w.dir}    # what is really on the disk\nrm -r {w.dir}    # when you are done")
+        return
+    if verb == "clean":
+        shutil.rmtree(EVIDENCE, ignore_errors=True)
+        for d in pathlib.Path(tempfile.gettempdir()).glob(PREFIX + "*"):
+            shutil.rmtree(d, ignore_errors=True)
+        return
+    if verb != "run":
+        sys.exit(__doc__)
+    all_of_them = sorted(f.stem for f in (HERE / "features").glob("*.md") if f.stem != "README")
+    unknown = [n for n in rest if n not in all_of_them]
+    if unknown:
+        sys.exit(f"no feature called {unknown[0]}; there are {', '.join(all_of_them)}")
+    failed, total = 0, 0
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("AT_ONCE", "4"))) as pool:
+        for name, steps, bad in pool.map(feature, rest or all_of_them):
+            total += steps
+            failed += bool(bad)
+            print(f"{'BAD' if bad else 'ok '} {name:20} {steps} steps", *bad, sep="\n    " if bad else "", flush=True)
+    print(f"\n{len(rest or all_of_them) - failed} of {len(rest or all_of_them)} features work, {total} steps. Evidence: {EVIDENCE}")
+    sys.exit(1 if failed else 0)
+
+
+main()

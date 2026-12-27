@@ -1,0 +1,41 @@
+# What the author's Mac can't show: that a fresh clone builds and passes on a clean Mac and on Linux. Everything else is
+# in ./check.
+name: tests
+on:
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", ".claude/**", "LICENSE"]
+  # Later requests can only use the downloads that the main branch has kept, so it runs there when these change.
+  push:
+    branches: [main]
+    paths: [Cargo.lock, Cargo.toml, rust-toolchain.toml, .github/workflows/tests.yml]
+  # By hand, for when GitHub did not start it.
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    strategy:
+      # Each system says what it has to say.
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      CARGO_INCREMENTAL: 0
+      # Without the formatter and clippy, which rust-toolchain.toml asks for and ./check uses.
+      RUSTUP_TOOLCHAIN: 1.98.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/1.98.1-*
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+      - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+      - run: cargo test --locked --no-fail-fast -- --test-threads 4

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Checks the model and, in the same run, that a promise breaks when a guard is taken out, for each guard.
+#   check         all of it
+#   check GUARD   the steps that lead to a broken promise without this guard
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+jar=${TLA_JAR:-$HOME/.cache/tla/tla2tools-1.7.4.jar}
+[ -f "$jar" ] || { echo "no TLA+ tools at $jar; set TLA_JAR"; exit 2; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; trap 'exit 130' INT TERM HUP
+cp "$here/NeverHalf.tla" "$tmp" && cd "$tmp" || exit 2
+promises="NeverLost StagedIsAlwaysWhole WholeAfterLooking SaysWhatIsSo EditsStay NeverStuck NeverHangs"
+guards=$(sed -n '/^Guards ==/,/>>/p' NeverHalf.tla | grep -o '"[A-Za-z]*"' | tr -d '"')
+
+cfg() { # WORLDS, and what is checked
+  printf 'SPECIFICATION Spec\nCONSTANTS Runs = {daily, byhand}  Kills = %s  MostRuns = %s  Worlds = {%s}\n%s\n' "${KILLS:-2}" "${MOST_RUNS:-3}" "$1" "$2" > NeverHalf.cfg
+}
+# Every order within the bounds. A run may end for good, so standing still at the end is no fault. Each
+# worker writes down the broken promises for itself, so one can be there more than once.
+tlc() { java -Xmx700m -XX:+UseSerialGC -cp "$jar" tlc2.TLC -deadlock -lncheck final -workers "${WORKERS:-3}" -metadir "$tmp/states" NeverHalf; }
+
+if [ $# -gt 0 ]; then
+  cfg "\"$1\"" "INVARIANTS $promises"
+  tlc; exit
+fi
+cfg "\"nothing\"$(printf ', "%s"' $guards)" "INVARIANT OnlyWithoutAGuard
+CONSTRAINT StillWhole
+PROPERTY EveryRunEnds"
+tlc > out 2>&1
+grep -q "No error has been found" out || { echo BROKEN; cat out; exit 1; }
+echo "holds   $(grep -o '[0-9,]* distinct states found' out | tail -1)"
+bad=0
+for g in $guards; do
+  b=$(sed -n "s/^<<\"$g\", \"\(.*\)\">>/\1/p" out | head -1)
+  if [ -n "$b" ]; then printf '%-20s taken out breaks %s\n' "$g" "$b"; else printf '%-20s TAKEN OUT BREAKS NOTHING\n' "$g"; bad=1; fi
+done
+exit $bad
